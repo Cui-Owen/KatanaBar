@@ -1,0 +1,26 @@
+# Swift Package Manager & Xcode build artifacts
+.build/
+.swiftpm/
+dist/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+Package.resolved
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# Local snapshots, logs, credentials, environment files
+*.log
+*snapshot*.json
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*

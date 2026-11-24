@@ -1,0 +1,174 @@
+/* KatanaBar — English. Keys are the Simplified Chinese source strings. */
+
+/* Panel: header, stats */
+"连接中…" = "Connecting…";
+"同步中…" = "Syncing…";
+"离线 · %@" = "Offline · %@";
+"立即刷新" = "Refresh Now";
+"运行" = "Running";
+"排队" = "Queued";
+"最早开跑" = "Next Start";
+"H200 空闲" = "H200 Free";
+"占用 %lld / 16 张 GPU" = "Using %lld of 16 GPUs";
+"另有 %lld 组依赖挂起 · 单用户上限 2000" = "%lld more held on dependencies · 2000 per user max";
+"无排队作业" = "No queued jobs";
+"≤2h 池 %lld/%lld · 12h 池 %lld/%lld" = "≤2h pool %lld/%lld · 12h pool %lld/%lld";
+
+/* Panel: sections and rows */
+"作业" = "Jobs";
+"正在读取队列…" = "Reading queue…";
+"没有运行或排队的作业" = "No running or queued jobs";
+"另外 %lld 组…" = "%lld More…";
+"剩余 %@" = "%@ left";
+"调度器计算中" = "Scheduler estimating";
+"等待 %@" = "Waiting on %@";
+"挂起" = "Held";
+"空闲 GPU" = "Free GPUs";
+"存储" = "Storage";
+"%@ · 已用 %lld%%" = "%@ · %lld%% used";
+"，写满会中断训练" = ". Training stops if it fills up.";
+"日志…" = "Logs…";
+"设置…" = "Settings…";
+"退出 KatanaBar" = "Quit KatanaBar";
+"返回" = "Back";
+
+/* Subpage titles */
+"显卡与队列" = "GPUs & Queues";
+"存储与日志" = "Storage & Logs";
+"设置" = "Settings";
+
+/* Job states */
+"运行中" = "Running";
+"排队中" = "Queued";
+"依赖挂起" = "Held";
+"收尾中" = "Exiting";
+"已结束" = "Finished";
+"完成" = "Done";
+"限时换棒 (75)" = "Walltime Handoff (75)";
+"退出码 %lld" = "Exit Code %lld";
+
+/* Jobs page */
+"活跃" = "Active";
+"最近结束" = "Recently Finished";
+"H200 空闲 %lld" = "%lld H200 Free";
+"已运行 %@" = "Ran %@";
+"子任务 %lld 运行 · %lld 排队 · %lld 结束" = "Subjobs: %lld running · %lld queued · %lld done";
+"%@ 开跑 · %@" = "Starts %@ · %@";
+"有效排队 %@" = "Eligible wait %@";
+"%@：%lld 排队 / %lld 在跑" = "%@: %lld queued / %lld running";
+"前序提前结束会自动插空" = "Starts earlier if jobs ahead finish early";
+"afterok · 上游退出码 0 后解锁" = "afterok · Unlocks when upstream exits 0";
+"afterany · 上游结束或返回 75 后接棒" = "afterany · Takes over when upstream ends or returns 75";
+"依赖挂起 · Hold_Types=%@" = "Held on dependency · Hold_Types=%@";
+"afterok 收敛" = "afterok gate";
+"afterany 接力" = "afterany relay";
+"日志" = "Logs";
+"收起分片" = "Hide Subjobs";
+"分片 %lld" = "%lld Subjobs";
+"耗时 %@" = "Took %@";
+"显存峰值 %@" = "Peak VRAM %@";
+"现代卡(无V100)" = "Modern GPU (no V100)";
+"任意GPU" = "Any GPU";
+
+/* Job model */
+"目标显卡满载排队中（等待空闲 GPU 释放）" = "Target GPUs are full (waiting for one to free up)";
+"目标节点可用内存不足" = "Not enough free memory on target node";
+"目标节点可用 CPU 核数不足" = "Not enough free CPU cores on target node";
+"已达单用户最高并发上限（16 张 GPU）" = "Per-user limit reached (16 GPUs)";
+"等待前序接力棒或上游阶段解锁" = "Waiting for the previous relay or upstream stage";
+"依赖锁挂起中，等待上游任务触发" = "Held on dependency, waiting for upstream job";
+"未命名作业" = "Untitled Job";
+"%@ 管线 (%lld 棒)" = "%@ Pipeline (%lld Stages)";
+"%@ 等 (%lld 棒)" = "%@ and More (%lld Stages)";
+
+/* Time */
+"即将启动 / 等待调度刷新" = "Starting soon / awaiting scheduler";
+"约 %lldh %lldm 后" = "in about %lldh %lldm";
+"约 %lldm 后" = "in about %lldm";
+"今日 %@" = "Today %@";
+"明日 %@" = "Tomorrow %@";
+
+/* GPUs page */
+"空闲" = "Free";
+"全部" = "All";
+"队列" = "Queues";
+"运行 / 排队" = "Running / Queued";
+"暂无显卡池数据" = "No GPU pool data";
+"≤2h 全校池" = "≤2h Shared Pool";
+"12h 公共池" = "12h Public Pool";
+"本院" = "Mine";
+"节点" = "Nodes";
+"没有符合条件的节点" = "No matching nodes";
+"离线或预留" = "Offline or reserved";
+"有空闲" = "Has free GPUs";
+"已满" = "Full";
+"CPU %lld/%lld · GPU 已用 %lld/%lld · %@" = "CPU %lld/%lld · GPU used %lld/%lld · %@";
+"不支持 BF16" = "No BF16 support";
+"空闲 %lld，共 %lld" = "%lld free of %lld";
+"12h 池有 %lld 张 H200 空闲" = "%lld H200 free in the 12h pool";
+"长训练可直接提交 walltime=12:00:00 立即上卡。" = "Long runs can start now with walltime=12:00:00.";
+"≤2h 池有 %lld 张 H200 空闲" = "%lld H200 free in the ≤2h pool";
+"12h 池已满。切成 walltime=02:00:00 的接力链即可开跑。" = "The 12h pool is full. Split training into a walltime=02:00:00 relay chain to start now.";
+"H200 全满 · ≤2h 池还有 %lld 张现代卡" = "H200 full · %lld modern GPUs free in the ≤2h pool";
+"评测或探针任务可用 mem_per_gpu_gte_62=True + 02:00:00 抢卡。" = "Eval or probe jobs can grab one with mem_per_gpu_gte_62=True + 02:00:00.";
+"现代卡负载高 · ≤2h %lld / 12h %lld" = "Modern GPUs busy · ≤2h %lld / 12h %lld";
+"建议挂好 ≤2h 接力链排队等回填，单用户最高并发 16 卡。" = "Queue a ≤2h relay chain and wait for backfill. Max 16 GPUs per user.";
+
+/* Storage & logs page */
+"配额" = "Quotas";
+"等待集群数据同步…" = "Waiting for cluster data…";
+"日志文件" = "Log File";
+"复制日志内容" = "Copy Log";
+"重新拉取日志" = "Reload Log";
+"未在 /srv/scratch 下找到日志文件" = "No log files found under /srv/scratch";
+"正在拉取最后 90 行…" = "Fetching the last 90 lines…";
+"最后 90 行 · 手动刷新" = "Last 90 lines · Manual refresh";
+"最后 90 行 · 每 %lld 秒刷新" = "Last 90 lines · Refreshes every %lld s";
+"(日志当前为空)" = "(Log is empty)";
+"[日志文件尚未生成或不存在]" = "[Log file not created yet or missing]";
+"读取日志失败：%@" = "Couldn’t read log: %@";
+
+/* Settings */
+"连接" = "Connection";
+"SSH 主机别名" = "SSH Host Alias";
+"自动刷新" = "Auto Refresh";
+"每 30 秒" = "Every 30 s";
+"每 60 秒" = "Every 60 s";
+"每 90 秒" = "Every 90 s";
+"每 3 分钟" = "Every 3 min";
+"仅手动" = "Manual Only";
+"连接复用" = "Connection Reuse";
+"SSH ControlMaster，刷新更快" = "SSH ControlMaster, faster refresh";
+"菜单栏显示" = "Menu Bar Shows";
+"任务数 + 最早预计开跑时间" = "Job Counts + Next Start Time";
+"仅显示任务计数 (R / Q / H)" = "Job Counts Only (R / Q / H)";
+"任务数 + H200 实时空闲数" = "Job Counts + Free H200s";
+"通知" = "Notifications";
+"作业状态通知" = "Job Status Alerts";
+"上卡开跑、完成、换棒 (75) 与异常退出" = "Start, finish, handoff (75) and failure";
+"KatanaBar 只通过一次只读 SSH 请求读取集群状态，不会在 $HOME 或 /srv/scratch 写入任何文件。" = "KatanaBar reads cluster status with one read-only SSH request and never writes files to $HOME or /srv/scratch.";
+
+/* Menu bar title */
+"Katana 离线" = "Katana Offline";
+"离线 · " = "Offline · ";
+"menubar.idle" = "Idle";
+"空闲 · H200:%lld" = "Idle · H200:%lld";
+
+/* Notifications */
+"Katana 任务已启动" = "Katana Job Started";
+"%@ [%@] 已上卡运行%@" = "%@ [%@] is running%@";
+"（节点 %@）" = " (node %@)";
+"Katana 切片换棒完成" = "Katana Handoff Complete";
+"%@ 已安全存档退出 (Exit 75)，自动交棒下一轮" = "%@ checkpointed and exited (Exit 75); the next stage takes over";
+"Katana 任务异常退出" = "Katana Job Failed";
+"%@ [%@] 退出码 %lld" = "%@ [%@] exit code %lld";
+"Katana 任务已完成" = "Katana Job Finished";
+"%@ [%@] 运行结束" = "%@ [%@] finished";
+
+/* Connection errors */
+"未连接校园网或 UNSW VPN（无法访问 Katana）" = "Not on the campus network or UNSW VPN (Katana unreachable)";
+"SSH 连接返回退出码 %d" = "SSH exited with code %d";
+"SSH 异常: %@" = "SSH error: %@";
+"连接 Katana 超时（请检查 UNSW VPN 状态）" = "Timed out connecting to Katana (check UNSW VPN)";
+"解析集群返回数据失败: %@" = "Couldn’t parse cluster data: %@";
+"返回内容为空" = "Empty response";
