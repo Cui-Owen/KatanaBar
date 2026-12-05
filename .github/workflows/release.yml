@@ -45,3 +45,6 @@ jobs:
             > ```bash
             > xattr -dr com.apple.quarantine /Applications/KatanaBar.app
             > ```
+
+            ---
+            Enjoying KatanaBar? [Buy Me a Coffee](https://buymeacoffee.com/knatman)
