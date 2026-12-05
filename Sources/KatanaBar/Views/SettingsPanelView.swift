@@ -4,6 +4,7 @@ import SwiftUI
 /// of System Settings, sized for the narrow panel. Changes apply immediately.
 struct SettingsPanelView: View {
     @ObservedObject var settings: AppSettings
+    @ObservedObject var winStore: WinGPUStore
 
     var body: some View {
         ScrollView {
@@ -54,6 +55,47 @@ struct SettingsPanelView: View {
                         detail: "SSH ControlMaster，刷新更快",
                         isOn: $settings.useSSHControlMaster
                     )
+                }
+
+                SectionHeader(title: "本地服务器")
+                    .padding(.top, Metrics.sectionGap)
+                InsetGroup {
+                    toggleRow(
+                        "显示本地 GPU 服务器",
+                        detail: "在同一面板查看本地显卡进程与队列排序",
+                        isOn: $settings.winGPUEnabled
+                    )
+                    if settings.winGPUEnabled {
+                        Divider()
+                        row {
+                            Text("本地主机别名")
+                            Spacer()
+                            TextField(String(localized: "本地主机别名"), text: $settings.winGPUHostAlias, prompt: Text(verbatim: "win-gpu"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .font(.system(size: 12, design: .monospaced))
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 112)
+                        }
+                        Divider()
+                        row {
+                            Text("队列脚本 (wgq)")
+                            Spacer()
+                            if winStore.snapshot?.wgqInstalled == true {
+                                Text("已就绪")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            QuietButton(
+                                title: winStore.snapshot?.wgqInstalled == true ? "同步更新" : "部署至远端",
+                                systemImage: "arrow.down.circle"
+                            ) {
+                                Task { await winStore.installPlugin() }
+                            }
+                            .disabled(winStore.isMutatingQueue)
+                        }
+                    }
                 }
 
                 SectionHeader(title: "菜单栏显示")

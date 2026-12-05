@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="housing" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#252830"/>
+      <stop offset="100%" stop-color="#14161B"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.25"/>
+    </linearGradient>
+    <filter id="dropShadow" x="-10%" y="-8%" width="120%" height="122%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Apple HIG macOS Squircle Base (824x824 centered in 1024x1024) -->
+  <g filter="url(#dropShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#housing)"/>
+    <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  </g>
+
+  <!-- 4x4 GPU Cluster Matrix (16-GPU cap; lit UNSW Yellow #FFDC00 cells form K) -->
+  <!-- Row 0 -->
+  <rect x="252" y="252" width="106" height="106" rx="26" fill="#FFDC00"/>
+  <rect x="390" y="252" width="106" height="106" rx="26" fill="#323640"/>
+  <rect x="528" y="252" width="106" height="106" rx="26" fill="#323640"/>
+  <rect x="666" y="252" width="106" height="106" rx="26" fill="#FFDC00"/>
+
+  <!-- Row 1 -->
+  <rect x="252" y="390" width="106" height="106" rx="26" fill="#FFDC00"/>
+  <rect x="390" y="390" width="106" height="106" rx="26" fill="#323640"/>
+  <rect x="528" y="390" width="106" height="106" rx="26" fill="#FFDC00"/>
+  <rect x="666" y="390" width="106" height="106" rx="26" fill="#323640"/>
+
+  <!-- Row 2 -->
+  <rect x="252" y="528" width="106" height="106" rx="26" fill="#FFDC00"/>
+  <rect x="390" y="528" width="106" height="106" rx="26" fill="#FFDC00"/>
+  <rect x="528" y="528" width="106" height="106" rx="26" fill="#FFDC00"/>
+  <rect x="666" y="528" width="106" height="106" rx="26" fill="#323640"/>
+
+  <!-- Row 3 -->
+  <rect x="252" y="666" width="106" height="106" rx="26" fill="#FFDC00"/>
+  <rect x="390" y="666" width="106" height="106" rx="26" fill="#323640"/>
+  <rect x="528" y="666" width="106" height="106" rx="26" fill="#323640"/>
+  <rect x="666" y="666" width="106" height="106" rx="26" fill="#FFDC00"/>
+</svg>

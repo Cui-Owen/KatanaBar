@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell scripts syntax
+        run: |
+          bash -n install.sh
+          bash -n Packaging/build_app.sh
+
+      - name: Build KatanaBar.app (Release)
+        run: bash Packaging/build_app.sh
+
+      - name: Verify bundle outputs
+        run: |
+          test -x dist/KatanaBar.app/Contents/MacOS/KatanaBar
+          test -f dist/KatanaBar.app/Contents/Resources/AppIcon.icns
+          test -f dist/KatanaBar.app/Contents/Resources/MenuBarTemplate.png
+          test -f dist/KatanaBar.app/Contents/Resources/MenuBarTemplate@2x.png
+          test -x dist/KatanaBar.app/Contents/Resources/wgq
+          test -f skills/unsw-katana-hpc/SKILL.md

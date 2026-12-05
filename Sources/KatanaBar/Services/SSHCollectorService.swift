@@ -5,6 +5,13 @@ enum CollectorError: LocalizedError, Sendable {
     case timeout
     case invalidJSON(detail: String)
 
+    var isAuthenticationFailure: Bool {
+        guard case .sshFailed(_, let stderr) = self else { return false }
+        return stderr.localizedCaseInsensitiveContains("Permission denied")
+            || stderr.localizedCaseInsensitiveContains("Host key verification failed")
+            || stderr.localizedCaseInsensitiveContains("Authentication failed")
+    }
+
     var errorDescription: String? {
         switch self {
         case .sshFailed(let code, let stderr):
@@ -21,6 +28,42 @@ enum CollectorError: LocalizedError, Sendable {
             return String(localized: "连接 Katana 超时（请检查 UNSW VPN 状态）")
         case .invalidJSON(let detail):
             return String(localized: "解析集群返回数据失败: \(detail)")
+        }
+    }
+
+    static func formatDecodingError(_ error: Error) -> String {
+        guard let decodingError = error as? DecodingError else {
+            return error.localizedDescription
+        }
+        func renderPath(_ keys: [CodingKey]) -> String {
+            guard !keys.isEmpty else { return "<root>" }
+            var out = ""
+            for key in keys {
+                if let idx = key.intValue {
+                    out += "[\(idx)]"
+                } else {
+                    out += out.isEmpty ? key.stringValue : ".\(key.stringValue)"
+                }
+            }
+            return out
+        }
+        switch decodingError {
+        case .typeMismatch(let type, let ctx):
+            let path = renderPath(ctx.codingPath)
+            let typeName = String(describing: type)
+            return String(localized: "\(path) 类型不匹配（期望 \(typeName)）")
+        case .valueNotFound(let type, let ctx):
+            let path = renderPath(ctx.codingPath)
+            let typeName = String(describing: type)
+            return String(localized: "\(path) 字段值为空（期望 \(typeName)）")
+        case .keyNotFound(let key, let ctx):
+            let path = renderPath(ctx.codingPath + [key])
+            return String(localized: "\(path) 缺少必填字段")
+        case .dataCorrupted(let ctx):
+            let prefix = ctx.codingPath.isEmpty ? "" : "\(renderPath(ctx.codingPath)): "
+            return "\(prefix)\(ctx.debugDescription)"
+        @unknown default:
+            return error.localizedDescription
         }
     }
 }
@@ -51,6 +94,23 @@ def run_cmd(cmd, timeout=8):
     except Exception as e:
         return -1, "", str(e)
 
+def opt_str(v):
+    if v is None:
+        return None
+    s = str(v)
+    return s if s != "" else None
+
+def opt_int(v):
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except Exception:
+        try:
+            return int(float(v))
+        except Exception:
+            return None
+
 def parse_pbs_epoch(s):
     if not s or not isinstance(s, str):
         return None
@@ -62,7 +122,7 @@ def parse_pbs_epoch(s):
     return None
 
 def short_job_id(raw_id):
-    s = raw_id.strip()
+    s = str(raw_id).strip()
     if "@" in s:
         s = s.split("@", 1)[0]
     if ".kman" in s:
@@ -72,18 +132,41 @@ def short_job_id(raw_id):
     return s
 
 def extract_vnode_name(vnode_str):
-    if not vnode_str or not isinstance(vnode_str, str):
+    s = opt_str(vnode_str)
+    if not s:
         return None
-    m = re.search(r"\(?([a-zA-Z0-9_-]+):", vnode_str)
+    m = re.search(r"\(?([a-zA-Z0-9_-]+):", s)
     if m:
         return m.group(1)
-    return vnode_str.strip("()")
+    return s.strip("()") or None
 
-def parse_depend(dep_str):
-    edges = []
-    if not dep_str or not isinstance(dep_str, str):
-        return edges
-    for clause in dep_str.split(","):
+def parse_hms_sec(s):
+    raw = opt_str(s)
+    if not raw:
+        return -1
+    parts = raw.strip().split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60
+    except Exception:
+        pass
+    return -1
+
+def parse_depend_clauses(dep_str):
+    upstream = []
+    downstream = []
+    dep_s = opt_str(dep_str)
+    if not dep_s:
+        return upstream, downstream
+    before_map = {
+        "beforeany": "afterany",
+        "beforeok": "afterok",
+        "beforenotok": "afternotok",
+        "before": "after",
+    }
+    for clause in dep_s.split(","):
         parts = clause.strip().split(":")
         if len(parts) < 2:
             continue
@@ -92,22 +175,31 @@ def parse_depend(dep_str):
             for target in parts[1:]:
                 tid = short_job_id(target)
                 if tid:
-                    edges.append({"relation": rel, "targetJobId": tid})
-    return edges
+                    upstream.append({"relation": rel, "targetJobId": tid})
+        elif rel in before_map:
+            mapped = before_map[rel]
+            for target in parts[1:]:
+                tid = short_job_id(target)
+                if tid:
+                    downstream.append({"relation": mapped, "childJobId": tid})
+    return upstream, downstream
 
 def parse_array_counts(s):
     res = {"Queued": 0, "Running": 0, "Exiting": 0, "Expired": 0}
-    if not s or not isinstance(s, str):
+    raw = opt_str(s)
+    if not raw:
         return res
-    for m in re.finditer(r"(Queued|Running|Exiting|Expired):(\d+)", s):
+    for m in re.finditer(r"(Queued|Running|Exiting|Expired):(\d+)", raw):
         res[m.group(1)] = int(m.group(2))
     return res
 
 def count_indices_spec(spec):
-    if not spec or not isinstance(spec, str) or spec.strip() == "-":
+    spec_s = opt_str(spec)
+    if not spec_s or spec_s.strip() == "-":
         return 0
+    spec_s = spec_s.split("%", 1)[0]
     total = 0
-    for part in spec.split(","):
+    for part in spec_s.split(","):
         part = part.strip()
         if "-" in part:
             seg = part.split("-", 1)
@@ -128,7 +220,7 @@ def count_indices_spec(spec):
 def parse_gpu_model_req(rlist):
     if not isinstance(rlist, dict):
         return None
-    ngpus = int(rlist.get("ngpus", 0) or 0)
+    ngpus = opt_int(rlist.get("ngpus")) or 0
     sel = str(rlist.get("select", ""))
     m = re.search(r"gpu_model=([A-Za-z0-9_-]+)", sel)
     if m:
@@ -142,8 +234,8 @@ def parse_gpu_model_req(rlist):
 def parse_avg_gpu_util(rused):
     if not isinstance(rused, dict):
         return None
-    raw = rused.get("GPU_smUtilization_average_per_node_gpu")
-    if not raw or not isinstance(raw, str):
+    raw = opt_str(rused.get("GPU_smUtilization_average_per_node_gpu"))
+    if not raw:
         return None
     vals = [int(x) for x in re.findall(r":(\d+)%", raw)]
     if vals:
@@ -168,13 +260,14 @@ def parse_jobs_bundle(raw_jobs_dict):
                 "index": idx,
                 "state": str(info.get("job_state", "Q")),
                 "execNode": extract_vnode_name(info.get("exec_vnode")),
-                "walltimeUsed": rused.get("walltime"),
+                "walltimeUsed": opt_str(rused.get("walltime")),
+                "fsUsage": opt_int(rused.get("fs_usage")),
                 "startTimeEpoch": parse_pbs_epoch(info.get("stime")),
-                "exitStatus": info.get("Exit_status"),
-                "comment": info.get("comment"),
-                "_maxGpuMem": rused.get("GPU_maxGpuMemoryUsed"),
+                "exitStatus": opt_int(info.get("Exit_status")),
+                "comment": opt_str(info.get("comment")),
+                "_maxGpuMem": opt_str(rused.get("GPU_maxGpuMemoryUsed")),
                 "_avgGpuUtil": parse_avg_gpu_util(rused),
-                "_cpuPct": rused.get("cpupercent"),
+                "_cpuPct": opt_int(rused.get("cpupercent")),
                 "_obittime": parse_pbs_epoch(info.get("obittime") or info.get("mtime")),
             })
         else:
@@ -188,7 +281,7 @@ def parse_jobs_bundle(raw_jobs_dict):
         est = info.get("estimated") or {}
         is_arr = str(info.get("array", "")).lower() == "true" or sid.endswith("[]")
         acounts = parse_array_counts(info.get("array_state_count"))
-        arr_spec = info.get("array_indices_submitted")
+        arr_spec = opt_str(info.get("array_indices_submitted"))
         total_arr = count_indices_spec(arr_spec) if is_arr else 1
 
         subs = sorted(subjobs_by_parent.get(sid, []), key=lambda x: x["index"])
@@ -201,20 +294,30 @@ def parse_jobs_bundle(raw_jobs_dict):
             if chosen:
                 exec_node = ",".join(chosen[:3]) + ("..." if len(chosen) > 3 else "")
 
-        wall_used = rused.get("walltime")
+        wall_used = opt_str(rused.get("walltime"))
         if not wall_used and subs:
-            w_cands = [s["walltimeUsed"] for s in subs if s.get("walltimeUsed")]
-            if w_cands:
-                wall_used = max(w_cands)
+            r_walls = [s["walltimeUsed"] for s in subs if s.get("state") == "R" and s.get("walltimeUsed")]
+            if r_walls:
+                wall_used = max(r_walls, key=parse_hms_sec)
+            else:
+                w_cands = [s["walltimeUsed"] for s in subs if s.get("walltimeUsed")]
+                if w_cands:
+                    wall_used = max(w_cands, key=parse_hms_sec)
 
-        exit_status = info.get("Exit_status")
-        if exit_status is None and subs:
+        parent_exit = opt_int(info.get("Exit_status"))
+        exit_status = parent_exit
+        if subs:
             exits = [s["exitStatus"] for s in subs if s.get("exitStatus") is not None]
             if exits:
-                non_zero = [e for e in exits if e != 0]
-                exit_status = non_zero[0] if non_zero else 0
+                hard_errors = [e for e in exits if e not in (0, 75)]
+                if hard_errors:
+                    exit_status = hard_errors[0]
+                elif 75 in exits:
+                    exit_status = 75
+                elif len(exits) == len(subs) or parent_exit in (None, 0):
+                    exit_status = 0
 
-        max_gpu_mem = rused.get("GPU_maxGpuMemoryUsed")
+        max_gpu_mem = opt_str(rused.get("GPU_maxGpuMemoryUsed"))
         if not max_gpu_mem and subs:
             gm = [s["_maxGpuMem"] for s in subs if s.get("_maxGpuMem")]
             if gm:
@@ -226,11 +329,17 @@ def parse_jobs_bundle(raw_jobs_dict):
             if gu:
                 avg_gpu_util = gu[-1]
 
-        cpu_pct = rused.get("cpupercent")
+        cpu_pct = opt_int(rused.get("cpupercent"))
         if cpu_pct is None and subs:
             cp = [s["_cpuPct"] for s in subs if s.get("_cpuPct") is not None]
             if cp:
                 cpu_pct = max(cp)
+
+        fs_usage = opt_int(rused.get("fs_usage"))
+        if subs:
+            sub_fs = [s["fsUsage"] for s in subs if s.get("fsUsage") is not None]
+            if sub_fs:
+                fs_usage = sum(sub_fs)
 
         start_ep = parse_pbs_epoch(info.get("stime"))
         if start_ep is None and subs:
@@ -238,36 +347,43 @@ def parse_jobs_bundle(raw_jobs_dict):
             if st_cands:
                 start_ep = min(st_cands)
 
-        fin_ep = parse_pbs_epoch(info.get("obittime")) or (
-            float(info["history_timestamp"]) if info.get("history_timestamp") else parse_pbs_epoch(info.get("mtime"))
-        )
+        fin_ep = parse_pbs_epoch(info.get("obittime"))
+        if fin_ep is None and info.get("history_timestamp") is not None:
+            try:
+                fin_ep = float(info["history_timestamp"])
+            except Exception:
+                fin_ep = None
+        if fin_ep is None:
+            fin_ep = parse_pbs_epoch(info.get("mtime"))
 
         clean_subs = [
             {k: v for k, v in s.items() if not k.startswith("_")}
             for s in subs
         ]
 
-        out_path = info.get("Output_Path")
-        if isinstance(out_path, str) and ":" in out_path:
-            out_path = out_path.split(":", 1)[1]
+        out_path = opt_str(info.get("Output_Path"))
+        if out_path and ":" in out_path:
+            out_path = out_path.split(":", 1)[1] or None
+
+        up_edges, down_edges = parse_depend_clauses(info.get("depend"))
 
         items.append({
             "id": sid,
-            "fullId": full_key,
+            "fullId": str(full_key),
             "jobName": str(info.get("Job_Name", sid)),
             "queue": str(info.get("queue", "")),
             "rawState": str(info.get("job_state", "Q")),
             "holdTypes": str(info.get("Hold_Types", "n")),
             "isArray": is_arr,
             "arrayIndicesSubmitted": arr_spec,
-            "arrayIndicesRemaining": info.get("array_indices_remaining"),
+            "arrayIndicesRemaining": opt_str(info.get("array_indices_remaining")),
             "arrayQueuedCount": acounts["Queued"],
             "arrayRunningCount": acounts["Running"],
             "arrayExitingCount": acounts["Exiting"],
             "arrayExpiredCount": acounts["Expired"],
             "totalArrayTaskCount": max(total_arr, 1),
-            "ncpus": int(rlist.get("ncpus", 1) or 1),
-            "ngpus": int(rlist.get("ngpus", 0) or 0),
+            "ncpus": opt_int(rlist.get("ncpus")) or 1,
+            "ngpus": opt_int(rlist.get("ngpus")) or 0,
             "memRequested": str(rlist.get("mem", "-")),
             "gpuModelRequested": parse_gpu_model_req(rlist),
             "walltimeRequested": str(rlist.get("walltime", "00:00:00")),
@@ -275,31 +391,53 @@ def parse_jobs_bundle(raw_jobs_dict):
             "createdTimeEpoch": parse_pbs_epoch(info.get("ctime")),
             "startTimeEpoch": start_ep,
             "finishedTimeEpoch": fin_ep,
-            "eligibleTime": info.get("eligible_time"),
+            "eligibleTime": opt_str(info.get("eligible_time")),
             "estimatedStartEpoch": parse_pbs_epoch(est.get("start_time")),
-            "estimatedStartRaw": est.get("start_time"),
+            "estimatedStartRaw": opt_str(est.get("start_time")),
             "estimatedNode": extract_vnode_name(est.get("exec_vnode")),
             "execNode": exec_node,
-            "comment": info.get("comment"),
-            "dependRaw": info.get("depend"),
-            "upstreamDependencies": parse_depend(info.get("depend")),
-            "workdir": vlist.get("PBS_O_WORKDIR"),
+            "comment": opt_str(info.get("comment")),
+            "dependRaw": opt_str(info.get("depend")),
+            "upstreamDependencies": up_edges,
+            "_downstreamEdges": down_edges,
+            "workdir": opt_str(vlist.get("PBS_O_WORKDIR")),
             "outputPath": out_path,
             "exitStatus": exit_status,
+            "fsUsage": fs_usage,
             "cpuPercent": cpu_pct,
             "maxGpuMemoryUsed": max_gpu_mem,
             "avgGpuUtilization": avg_gpu_util,
             "subjobs": clean_subs,
         })
+
+    # Reconcile reverse before* edges (when PBS clears after* on an unlocked child while parent is still E/R)
+    by_id = {it["id"]: it for it in items}
+    by_num = {it["id"].replace("[]", ""): it for it in items}
+    for it in items:
+        for d in it.pop("_downstreamEdges", []):
+            child_id = d["childJobId"]
+            child = by_id.get(child_id) or by_num.get(child_id.replace("[]", ""))
+            if child is not None:
+                existing_targets = {e["targetJobId"].replace("[]", "") for e in child["upstreamDependencies"]}
+                if it["id"].replace("[]", "") not in existing_targets:
+                    child["upstreamDependencies"].append({"relation": d["relation"], "targetJobId": it["id"]})
+
     return items
 
+def numeric_id_key(jid):
+    m = re.match(r"^(\d+)", str(jid))
+    return int(m.group(1)) if m else 0
+
 def fetch_active_jobs():
-    rc, out, _ = run_cmd(["/opt/pbs/bin/qstat", "-u", USER])
-    ids = []
-    for line in out.splitlines():
-        m = re.match(r"^(\d+(?:\[\])?)\.kman", line.strip())
-        if m:
-            ids.append(m.group(1))
+    rc, out, _ = run_cmd(["/opt/pbs/bin/qselect", "-u", USER])
+    ids = [short_job_id(line) for line in out.splitlines() if line.strip()]
+    if rc != 0:
+        rc_fb, out_fb, _ = run_cmd(["/opt/pbs/bin/qstat", "-u", USER])
+        ids = []
+        for line in out_fb.splitlines():
+            m = re.match(r"^(\d+(?:\[\])?)", line.strip())
+            if m:
+                ids.append(m.group(1))
     if not ids:
         return "23.06", []
     rc2, out2, _ = run_cmd(["/opt/pbs/bin/qstat", "-t", "-f", "-F", "json"] + ids, timeout=10)
@@ -310,22 +448,25 @@ def fetch_active_jobs():
     return ver, parse_jobs_bundle(data.get("Jobs") or {})
 
 def fetch_recent_finished():
-    rc, out, _ = run_cmd(["/opt/pbs/bin/qstat", "-x", "-u", USER])
-    finished_ids = []
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 10 and re.match(r"^\d+", parts[0]) and parts[9] == "F":
-            jid = short_job_id(parts[0])
-            finished_ids.append(jid)
-    recent_ids = finished_ids[-10:]
+    rc, out, _ = run_cmd(["/opt/pbs/bin/qselect", "-x", "-s", "FX", "-u", USER])
+    finished_ids = [short_job_id(line) for line in out.splitlines() if line.strip()]
+    if rc != 0:
+        rc_fb, out_fb, _ = run_cmd(["/opt/pbs/bin/qstat", "-x", "-u", USER])
+        finished_ids = []
+        for line in out_fb.splitlines():
+            parts = line.split()
+            if len(parts) >= 10 and re.match(r"^\d+", parts[0]) and parts[-2] in ("F", "X"):
+                finished_ids.append(short_job_id(parts[0]))
+    finished_ids.sort(key=numeric_id_key)
+    recent_ids = finished_ids[-80:]
     if not recent_ids:
         return []
-    rc2, out2, _ = run_cmd(["/opt/pbs/bin/qstat", "-x", "-t", "-f", "-F", "json"] + recent_ids, timeout=10)
+    rc2, out2, _ = run_cmd(["/opt/pbs/bin/qstat", "-x", "-t", "-f", "-F", "json"] + recent_ids, timeout=12)
     if rc2 != 0 or not out2.strip():
         return []
     data = json.loads(out2)
     items = parse_jobs_bundle(data.get("Jobs") or {})
-    items.sort(key=lambda x: x.get("finishedTimeEpoch") or 0, reverse=True)
+    items.sort(key=lambda x: (x.get("finishedTimeEpoch") or 0, numeric_id_key(x.get("id"))), reverse=True)
     return items
 
 def fetch_pstat_gpu():
@@ -336,20 +477,20 @@ def fetch_pstat_gpu():
     nodes_out = []
     for name, n in sorted((data.get("nodes") or {}).items()):
         owners = n.get("owners") or []
-        owner = owners[0] if owners else "general"
+        owner = str(owners[0]) if owners else "general"
         nodes_out.append({
-            "name": name,
+            "name": str(name),
             "state": str(n.get("state", "unknown")),
             "ownerGroup": owner,
             "gpuModel": str(n.get("gpu_model") or "GPU"),
-            "ngpusUsed": int(n.get("ngpus_used", 0) or 0),
-            "ngpusTotal": int(n.get("ngpus", 0) or 0),
-            "ncpusUsed": int(n.get("ncpus_used", 0) or 0),
-            "ncpusTotal": int(n.get("ncpus", 0) or 0),
-            "memUsedBytes": int(n.get("mem_used", 0) or 0),
-            "memTotalBytes": int(n.get("mem", 0) or 0),
-            "cpuPerGpuBin": n.get("cpu_per_gpu_bin"),
-            "memPerGpuBin": n.get("mem_per_gpu_bin"),
+            "ngpusUsed": opt_int(n.get("ngpus_used")) or 0,
+            "ngpusTotal": opt_int(n.get("ngpus")) or 0,
+            "ncpusUsed": opt_int(n.get("ncpus_used")) or 0,
+            "ncpusTotal": opt_int(n.get("ncpus")) or 0,
+            "memUsedBytes": opt_int(n.get("mem_used")) or 0,
+            "memTotalBytes": opt_int(n.get("mem")) or 0,
+            "cpuPerGpuBin": opt_int(n.get("cpu_per_gpu_bin")),
+            "memPerGpuBin": opt_int(n.get("mem_per_gpu_bin")),
             "runningJobCount": len(n.get("jobs") or {}),
         })
     return nodes_out
@@ -403,7 +544,7 @@ def fetch_quotas():
     quotas.sort(key=lambda x: 0 if "scratch" in x["mountPath"] else 1)
     return quotas
 
-def discover_logs(workdirs):
+def discover_logs(workdirs, active_job_names):
     cand_dirs = set()
     for wd in workdirs:
         if wd and os.path.isdir(wd):
@@ -413,26 +554,31 @@ def discover_logs(workdirs):
             cand_dirs.add(d)
     files = []
     seen_paths = set()
+    active_prefixes = tuple(f"{n}_" for n in active_job_names if n) + tuple(f"{n}." for n in active_job_names if n)
     for d in cand_dirs:
         proj = os.path.basename(os.path.dirname(d)) if d.endswith("/logs") else os.path.basename(d)
-        for pat in ("*.live.log", "*.log", "*.o[0-9]*"):
+        for pat in ("*.live.log", "*.log", "*.o[0-9]*", "*.e[0-9]*"):
             for fp in glob.glob(os.path.join(d, pat)):
                 if fp in seen_paths or not os.path.isfile(fp):
                     continue
                 seen_paths.add(fp)
                 try:
                     st = os.stat(fp)
+                    bname = os.path.basename(fp)
                     files.append({
-                        "name": os.path.basename(fp),
+                        "name": bname,
                         "path": fp,
                         "projectName": proj,
                         "sizeBytes": st.st_size,
                         "modifiedEpoch": st.st_mtime,
+                        "_prio": 1 if (bname.startswith(active_prefixes) or bname.endswith(".live.log")) else 0,
                     })
                 except Exception:
                     pass
-    files.sort(key=lambda x: x["modifiedEpoch"], reverse=True)
-    return files[:20]
+    files.sort(key=lambda x: (x["_prio"], x["modifiedEpoch"]), reverse=True)
+    chosen = files[:40]
+    chosen.sort(key=lambda x: x["modifiedEpoch"], reverse=True)
+    return [{k: v for k, v in f.items() if not k.startswith("_")} for f in chosen]
 
 def detect_faculty_group():
     try:
@@ -459,7 +605,8 @@ def main():
         quotas = f_df.result()
 
     workdirs = [j.get("workdir") for j in (active_jobs + fin_jobs) if j.get("workdir")]
-    logs = discover_logs(workdirs)
+    active_names = [j.get("jobName") for j in active_jobs if j.get("jobName") and j.get("rawState") in ("R", "B", "E")]
+    logs = discover_logs(workdirs, active_names)
 
     payload = {
         "serverTimestamp": int(time.time()),
@@ -480,14 +627,12 @@ if __name__ == "__main__":
 """#
 
     func fetchClusterSnapshot(hostAlias: String, useControlMaster: Bool) async throws -> ClusterSnapshot {
-        let sshArgs = buildSSHArgs(
+        let (code, stdout, stderr) = try await SSHProcessRunner.runSSH(
             hostAlias: hostAlias,
             useControlMaster: useControlMaster,
-            remoteCommand: "/usr/bin/python3.12 -"
-        )
-        let (code, stdout, stderr) = try await Self.runProcess(
-            executable: "/usr/bin/ssh",
-            arguments: sshArgs,
+            socketPrefix: "katanabar-cm",
+            connectTimeout: 7,
+            remoteCommand: "/usr/bin/python3.12 -",
             stdinString: Self.remotePythonCollector,
             timeoutSeconds: 15
         )
@@ -528,7 +673,7 @@ if __name__ == "__main__":
                 recentLogs: decoded.recentLogs
             )
         } catch {
-            throw CollectorError.invalidJSON(detail: error.localizedDescription)
+            throw CollectorError.invalidJSON(detail: CollectorError.formatDecodingError(error))
         }
     }
 
@@ -536,22 +681,20 @@ if __name__ == "__main__":
         let encodedPathData = try JSONEncoder().encode(remotePath)
         let jsonPathLiteral = String(data: encodedPathData, encoding: .utf8) ?? "\"\""
         let pyScript = """
-import json, os, subprocess, sys
-p = json.loads(\(jsonPathLiteral)) if False else \(jsonPathLiteral)
+import os, subprocess, sys
+p = \(jsonPathLiteral)
 if not os.path.isfile(p):
     sys.stdout.write(f"[日志文件尚未生成或不存在]\\n{p}\\n")
 else:
     r = subprocess.run(["tail", "-n", "\(max(lineCount, 10))", p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     sys.stdout.write(r.stdout)
 """
-        let sshArgs = buildSSHArgs(
+        let (code, stdout, stderr) = try await SSHProcessRunner.runSSH(
             hostAlias: hostAlias,
             useControlMaster: useControlMaster,
-            remoteCommand: "/usr/bin/python3.12 -"
-        )
-        let (code, stdout, stderr) = try await Self.runProcess(
-            executable: "/usr/bin/ssh",
-            arguments: sshArgs,
+            socketPrefix: "katanabar-cm",
+            connectTimeout: 7,
+            remoteCommand: "/usr/bin/python3.12 -",
             stdinString: pyScript,
             timeoutSeconds: 10
         )
@@ -559,99 +702,5 @@ else:
             throw CollectorError.sshFailed(code: code, stderr: stderr)
         }
         return stdout.isEmpty ? String(localized: "(日志当前为空)") : stdout
-    }
-
-    private func buildSSHArgs(hostAlias: String, useControlMaster: Bool, remoteCommand: String) -> [String] {
-        var args = [
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=7",
-            "-o", "ServerAliveInterval=5",
-            "-o", "ServerAliveCountMax=2"
-        ]
-        if useControlMaster {
-            args += [
-                "-o", "ControlMaster=auto",
-                "-o", "ControlPersist=180",
-                "-o", "ControlPath=/tmp/katanabar-cm-%r@%h:%p"
-            ]
-        }
-        args += [hostAlias, remoteCommand]
-        return args
-    }
-
-    /// Non-blocking subprocess execution that reads stdout & stderr concurrently to prevent >64KB pipe deadlocks
-    /// and enforces a strict wall-clock timeout.
-    private static func runProcess(
-        executable: String,
-        arguments: [String],
-        stdinString: String?,
-        timeoutSeconds: Double
-    ) async throws -> (Int32, String, String) {
-        try await Task.detached(priority: .utility) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: executable)
-            proc.arguments = arguments
-
-            var env = ProcessInfo.processInfo.environment
-            if env["HOME"] == nil {
-                env["HOME"] = NSHomeDirectory()
-            }
-            proc.environment = env
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardOutput = outPipe
-            proc.standardError = errPipe
-
-            let inPipe: Pipe?
-            if stdinString != nil {
-                let p = Pipe()
-                proc.standardInput = p
-                inPipe = p
-            } else {
-                inPipe = nil
-            }
-
-            try proc.run()
-
-            if let input = stdinString, let inHandle = inPipe?.fileHandleForWriting {
-                if let d = input.data(using: .utf8) {
-                    try? inHandle.write(contentsOf: d)
-                }
-                try? inHandle.close()
-            }
-
-            final class TimeoutFlag: @unchecked Sendable {
-                var didTimeout = false
-            }
-            let flag = TimeoutFlag()
-
-            let watchdog = DispatchWorkItem {
-                if proc.isRunning {
-                    flag.didTimeout = true
-                    proc.terminate()
-                }
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: watchdog)
-
-            async let outData = Task.detached {
-                outPipe.fileHandleForReading.readDataToEndOfFile()
-            }.value
-            async let errData = Task.detached {
-                errPipe.fileHandleForReading.readDataToEndOfFile()
-            }.value
-
-            let (stdoutBytes, stderrBytes) = await (outData, errData)
-            proc.waitUntilExit()
-            watchdog.cancel()
-
-            if flag.didTimeout {
-                throw CollectorError.timeout
-            }
-
-            let outStr = String(data: stdoutBytes, encoding: .utf8) ?? ""
-            let errStr = String(data: stderrBytes, encoding: .utf8) ?? ""
-            return (proc.terminationStatus, outStr, errStr)
-        }.value
     }
 }

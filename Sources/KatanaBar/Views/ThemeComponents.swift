@@ -4,8 +4,8 @@ import SwiftUI
 // MARK: - Palette & Metrics
 
 extension Color {
-    /// UNSW Yellow, applied once as the app-wide tint (accent) on the popover root.
-    static let unswYellow = Color(red: 1.0, green: 0.839, blue: 0.0)
+    /// Official UNSW Yellow (#FFDC00), applied once as the app-wide tint (accent) on the popover root.
+    static let unswYellow = Color(red: 1.0, green: 0.8627, blue: 0.0)
 
     /// Inset-group fill: slightly lighter than the popover material in Light,
     /// a faint lift in Dark — the System Settings / Control Center module look.

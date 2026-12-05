@@ -43,6 +43,14 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(useSSHControlMaster, forKey: "useSSHControlMaster") }
     }
 
+    @Published var winGPUEnabled: Bool {
+        didSet { UserDefaults.standard.set(winGPUEnabled, forKey: "winGPUEnabled") }
+    }
+
+    @Published var winGPUHostAlias: String {
+        didSet { UserDefaults.standard.set(winGPUHostAlias, forKey: "winGPUHostAlias") }
+    }
+
     init() {
         let defaults = UserDefaults.standard
         self.sshHostAlias = defaults.string(forKey: "sshHostAlias") ?? "katana"
@@ -60,5 +68,11 @@ final class AppSettings: ObservableObject {
         } else {
             self.useSSHControlMaster = defaults.bool(forKey: "useSSHControlMaster")
         }
+        if defaults.object(forKey: "winGPUEnabled") == nil {
+            self.winGPUEnabled = false
+        } else {
+            self.winGPUEnabled = defaults.bool(forKey: "winGPUEnabled")
+        }
+        self.winGPUHostAlias = defaults.string(forKey: "winGPUHostAlias") ?? "win-gpu"
     }
 }

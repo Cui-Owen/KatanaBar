@@ -10,7 +10,8 @@ APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
-ICON_SRC="${ROOT_DIR}/Packaging/AppIconSource.png"
+APP_ICON_SVG="${ROOT_DIR}/Packaging/AppIcon.svg"
+MENUBAR_SVG="${ROOT_DIR}/Packaging/MenuBarTemplate.svg"
 
 echo "[1/4] Building ${APP_NAME} (Release, arm64)..."
 swift build -c release
@@ -26,69 +27,145 @@ chmod +x "${MACOS_DIR}/${APP_NAME}"
 cp "${ROOT_DIR}/Packaging/Info.plist" "${CONTENTS_DIR}/Info.plist"
 # Localizations (zh-Hans source strings, en translations); the system language picks one.
 cp -R "${ROOT_DIR}/Packaging/Localization/"*.lproj "${RESOURCES_DIR}/"
+cp "${ROOT_DIR}/Plugins/wgq" "${RESOURCES_DIR}/wgq"
+chmod +x "${RESOURCES_DIR}/wgq"
 
-echo "[3/4] Generating AppIcon.icns and MenuBar retina icons from custom artwork..."
+echo "[3/4] Generating AppIcon.icns and MenuBar retina icons from vector SVGs..."
 ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "${ICONSET_TMP}"
 
-python3 - "${ICON_SRC}" "${ICONSET_TMP}" "${RESOURCES_DIR}" <<'PY'
-import sys
-import numpy as np
-from PIL import Image, ImageChops, ImageFilter
+if command -v rsvg-convert >/dev/null 2>&1; then
+    rsvg-convert -w 16   -h 16   "${MENUBAR_SVG}"  -o "${RESOURCES_DIR}/MenuBarTemplate.png"
+    rsvg-convert -w 32   -h 32   "${MENUBAR_SVG}"  -o "${RESOURCES_DIR}/MenuBarTemplate@2x.png"
+    rsvg-convert -w 18   -h 18   "${APP_ICON_SVG}" -o "${RESOURCES_DIR}/MenuBarIcon.png"
+    rsvg-convert -w 36   -h 36   "${APP_ICON_SVG}" -o "${RESOURCES_DIR}/MenuBarIcon@2x.png"
+    rsvg-convert -w 26   -h 26   "${APP_ICON_SVG}" -o "${RESOURCES_DIR}/HeaderAvatar.png"
+    rsvg-convert -w 52   -h 52   "${APP_ICON_SVG}" -o "${RESOURCES_DIR}/HeaderAvatar@2x.png"
 
-src_path, iconset_dir, res_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-src = Image.open(src_path).convert("RGBA")
+    for spec in \
+        "16:icon_16x16.png" \
+        "32:icon_16x16@2x.png" \
+        "32:icon_32x32.png" \
+        "64:icon_32x32@2x.png" \
+        "128:icon_128x128.png" \
+        "256:icon_128x128@2x.png" \
+        "256:icon_256x256.png" \
+        "512:icon_256x256@2x.png" \
+        "512:icon_512x512.png" \
+        "1024:icon_512x512@2x.png"
+    do
+        px="${spec%%:*}"
+        fname="${spec#*:}"
+        rsvg-convert -w "${px}" -h "${px}" "${APP_ICON_SVG}" -o "${ICONSET_TMP}/${fname}"
+    done
+else
+    # Zero-dependency macOS CoreGraphics fallback matching Packaging/AppIcon.svg & MenuBarTemplate.svg
+    swift - "${ICONSET_TMP}" "${RESOURCES_DIR}" <<'SWIFT'
+import AppKit
+import CoreGraphics
+import Foundation
 
-# 1. Crop tightly around non-transparent silhouette for crisp small sizes
-arr = np.array(src)
-ys, xs = np.where(arr[:, :, 3] > 10)
-x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
-cropped = src.crop((x0, y0, x1 + 1, y1 + 1))
+let iconsetDir = CommandLine.arguments[1]
+let resDir = CommandLine.arguments[2]
 
-def make_square(im: Image.Image, pad_ratio: float = 0.06) -> Image.Image:
-    w, h = im.size
-    side = int(round(max(w, h) * (1.0 + 2.0 * pad_ratio)))
-    canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-    canvas.paste(im, ((side - w) // 2, (side - h) // 2), im)
-    return canvas
+let litCells: Set<Int> = [
+    0, 3,       // Row 0
+    4, 6,       // Row 1
+    8, 9, 10,   // Row 2
+    12, 15,     // Row 3
+]
 
-def with_subtle_edge(im: Image.Image, out_px: int) -> Image.Image:
-    sq = make_square(im, pad_ratio=0.06).resize((out_px, out_px), Image.Resampling.LANCZOS)
-    # Add a subtle dark halo behind white silhouette so it stays legible on both light & dark macOS menu bars
-    alpha = sq.split()[3]
-    dilated = alpha.filter(ImageFilter.MaxFilter(3))
-    shadow = Image.new("RGBA", (out_px, out_px), (20, 24, 30, 0))
-    shadow_alpha = dilated.point(lambda a: min(int(a * 0.42), 115))
-    shadow.putalpha(shadow_alpha)
-    return Image.alpha_composite(shadow, sq)
+func savePNG(_ image: CGImage, to path: String) {
+    let rep = NSBitmapImageRep(cgImage: image)
+    guard let data = rep.representation(using: .png, properties: [:]) else {
+        fatalError("Failed to encode PNG: \(path)")
+    }
+    try! data.write(to: URL(fileURLWithPath: path))
+}
 
-def template_silhouette(im: Image.Image, out_px: int) -> Image.Image:
-    # HIG: menu bar extras use black + clear template images so the system can tint them
-    # for light/dark menu bars and the selected state. Solid face silhouette, features knocked out.
-    alpha = im.split()[3]
-    solid = alpha.point(lambda v: 255 if v > 128 else 0)
-    dark = im.convert("L").point(lambda v: 255 if v < 128 else 0)
-    features = ImageChops.multiply(dark, solid).filter(ImageFilter.MaxFilter(17))
-    mask = ImageChops.subtract(solid, features)
-    w, h = mask.size
-    side = int(round(max(w, h) * 1.08))
-    canvas = Image.new("L", (side, side), 0)
-    canvas.paste(mask, ((side - w) // 2, (side - h) // 2))
-    out = Image.new("RGBA", (out_px, out_px), (0, 0, 0, 255))
-    out.putalpha(canvas.resize((out_px, out_px), Image.Resampling.LANCZOS))
-    return out
+func makeContext(size: Int) -> CGContext {
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(
+        data: nil,
+        width: size,
+        height: size,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    ctx.interpolationQuality = .high
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    // Flip to top-left origin to match SVG coordinates
+    ctx.translateBy(x: 0, y: CGFloat(size))
+    ctx.scaleBy(x: 1, y: -1)
+    return ctx
+}
 
-# Menu bar icons (18pt @1x, @2x) and Popover header avatar (26pt @1x, @2x)
-template_silhouette(cropped, 18).save(f"{res_dir}/MenuBarTemplate.png")
-template_silhouette(cropped, 36).save(f"{res_dir}/MenuBarTemplate@2x.png")
-with_subtle_edge(cropped, 18).save(f"{res_dir}/MenuBarIcon.png")
-with_subtle_edge(cropped, 36).save(f"{res_dir}/MenuBarIcon@2x.png")
-with_subtle_edge(cropped, 26).save(f"{res_dir}/HeaderAvatar.png")
-with_subtle_edge(cropped, 52).save(f"{res_dir}/HeaderAvatar@2x.png")
+func renderAppIcon(px: Int) -> CGImage {
+    let ctx = makeContext(size: px)
+    let s = CGFloat(px) / 1024.0
+    ctx.scaleBy(x: s, y: s)
 
-# AppIcon.icns sizes (macOS standard squircle-friendly padded artwork)
-app_sq = make_square(cropped, pad_ratio=0.10)
-spec = [
+    let housingRect = CGRect(x: 100, y: 100, width: 824, height: 824)
+    let housingPath = CGPath(roundedRect: housingRect, cornerWidth: 185, cornerHeight: 185, transform: nil)
+    ctx.saveGState()
+    ctx.addPath(housingPath)
+    ctx.clip()
+    let gradColors = [
+        CGColor(red: 0x25/255.0, green: 0x28/255.0, blue: 0x30/255.0, alpha: 1),
+        CGColor(red: 0x14/255.0, green: 0x16/255.0, blue: 0x1B/255.0, alpha: 1),
+    ] as CFArray
+    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gradColors, locations: [0, 1])!
+    ctx.drawLinearGradient(grad, start: CGPoint(x: 512, y: 100), end: CGPoint(x: 512, y: 924), options: [])
+    ctx.restoreGState()
+
+    let yellow = CGColor(red: 1.0, green: 0xDC/255.0, blue: 0.0, alpha: 1.0)
+    let idle = CGColor(red: 0x32/255.0, green: 0x36/255.0, blue: 0x40/255.0, alpha: 1.0)
+    let coords: [CGFloat] = [252, 390, 528, 666]
+    for row in 0..<4 {
+        for col in 0..<4 {
+            let idx = row * 4 + col
+            let rect = CGRect(x: coords[col], y: coords[row], width: 106, height: 106)
+            let p = CGPath(roundedRect: rect, cornerWidth: 26, cornerHeight: 26, transform: nil)
+            ctx.setFillColor(litCells.contains(idx) ? yellow : idle)
+            ctx.addPath(p)
+            ctx.fillPath()
+        }
+    }
+    return ctx.makeImage()!
+}
+
+func renderMenuBarTemplate(px: Int) -> CGImage {
+    let ctx = makeContext(size: px)
+    let s = CGFloat(px) / 32.0
+    ctx.scaleBy(x: s, y: s)
+
+    let active = CGColor(red: 0, green: 0, blue: 0, alpha: 1.0)
+    let dim = CGColor(red: 0, green: 0, blue: 0, alpha: 0.30)
+    let coords: [CGFloat] = [3, 10, 17, 24]
+    for row in 0..<4 {
+        for col in 0..<4 {
+            let idx = row * 4 + col
+            let rect = CGRect(x: coords[col], y: coords[row], width: 5, height: 5)
+            let p = CGPath(roundedRect: rect, cornerWidth: 1.25, cornerHeight: 1.25, transform: nil)
+            ctx.setFillColor(litCells.contains(idx) ? active : dim)
+            ctx.addPath(p)
+            ctx.fillPath()
+        }
+    }
+    return ctx.makeImage()!
+}
+
+savePNG(renderMenuBarTemplate(px: 16), to: "\(resDir)/MenuBarTemplate.png")
+savePNG(renderMenuBarTemplate(px: 32), to: "\(resDir)/MenuBarTemplate@2x.png")
+savePNG(renderAppIcon(px: 18), to: "\(resDir)/MenuBarIcon.png")
+savePNG(renderAppIcon(px: 36), to: "\(resDir)/MenuBarIcon@2x.png")
+savePNG(renderAppIcon(px: 26), to: "\(resDir)/HeaderAvatar.png")
+savePNG(renderAppIcon(px: 52), to: "\(resDir)/HeaderAvatar@2x.png")
+
+let specs: [(Int, String)] = [
     (16, "icon_16x16.png"),
     (32, "icon_16x16@2x.png"),
     (32, "icon_32x32.png"),
@@ -100,9 +177,11 @@ spec = [
     (512, "icon_512x512.png"),
     (1024, "icon_512x512@2x.png"),
 ]
-for px, fname in spec:
-    app_sq.resize((px, px), Image.Resampling.LANCZOS).save(f"{iconset_dir}/{fname}")
-PY
+for (px, fname) in specs {
+    savePNG(renderAppIcon(px: px), to: "\(iconsetDir)/\(fname)")
+}
+SWIFT
+fi
 
 iconutil -c icns "${ICONSET_TMP}" -o "${RESOURCES_DIR}/AppIcon.icns"
 rm -rf "$(dirname "${ICONSET_TMP}")"

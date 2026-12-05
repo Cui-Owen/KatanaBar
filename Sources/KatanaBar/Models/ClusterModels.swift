@@ -45,7 +45,7 @@ struct ClusterSnapshot: Codable, Sendable, Equatable {
 
     var queuedTaskCount: Int {
         activeJobs.reduce(0) { acc, job in
-            guard job.effectiveState == "Q" || job.effectiveState == "B" else { return acc }
+            guard job.effectiveState == "Q" || job.rawState == "B" else { return acc }
             if job.isArray {
                 return acc + job.arrayQueuedCount
             }
@@ -65,10 +65,12 @@ struct ClusterSnapshot: Codable, Sendable, Equatable {
         }
     }
 
-    /// Earliest estimated start date across all queued jobs
+    /// Earliest estimated start date across jobs that actually still have queued tasks
     var earliestEstimatedStart: Date? {
         activeJobs
+            .filter { $0.effectiveState == "Q" || ($0.rawState == "B" && $0.arrayQueuedCount > 0) }
             .compactMap { $0.estimatedStartDate }
+            .filter { $0.timeIntervalSince(fetchedAt) > -300 }
             .min()
     }
 
@@ -95,7 +97,7 @@ struct ClusterSnapshot: Codable, Sendable, Equatable {
             var offline12h = 0
 
             for n in nodes {
-                let isDown = n.state.lowercased().contains("offline") || n.state.lowercased().contains("down")
+                let isDown = n.isOfflineOrReserved
                 if isDown {
                     offline2h += n.ngpusTotal
                 } else {
@@ -130,12 +132,52 @@ struct ClusterSnapshot: Codable, Sendable, Equatable {
         gpuPoolSummaries.first { $0.gpuModel == "H200" }
     }
 
+    var bestAlternativeModernPool: GPUPoolSummary? {
+        gpuPoolSummaries
+            .filter { !$0.isLegacyFP16Only && $0.gpuModel != "H200" && $0.free2h > 0 }
+            .max { a, b in
+                if a.free2h != b.free2h { return a.free2h < b.free2h }
+                return a.free12h < b.free12h
+            }
+    }
+
     var modernFree2hGPUs: Int {
         gpuPoolSummaries.filter { !$0.isLegacyFP16Only }.reduce(0) { $0 + $1.free2h }
     }
 
     var modernFree12hGPUs: Int {
         gpuPoolSummaries.filter { !$0.isLegacyFP16Only }.reduce(0) { $0 + $1.free12h }
+    }
+
+    /// Synthesizes a valid `#PBS -l` resource snippet aligned with `unsw-katana-hpc` rules and live pool availability.
+    func recommendedPBSSnippet(fairshare: FairshareSummary? = nil) -> String {
+        let h200_12h = h200Summary?.free12h ?? 0
+        let h200_2h = h200Summary?.free2h ?? 0
+        let isHeavyLoad = fairshare?.loadTier == .heavy
+
+        if h200_12h > 0 && !isHeavyLoad {
+            return """
+            #PBS -l select=1:ncpus=4:mem=32gb:ngpus=1:gpu_model=H200
+            #PBS -l walltime=12:00:00
+            """
+        } else if h200_2h > 0 {
+            return """
+            #PBS -l select=1:ncpus=4:mem=32gb:ngpus=1:gpu_model=H200
+            #PBS -l walltime=02:00:00
+            """
+        } else if let alt = bestAlternativeModernPool {
+            let wall = (alt.free12h > 0 && !isHeavyLoad) ? "12:00:00" : (isHeavyLoad ? "00:45:00" : "02:00:00")
+            return """
+            #PBS -l select=1:ncpus=4:mem=32gb:ngpus=1:gpu_model=\(alt.gpuModel)
+            #PBS -l walltime=\(wall)
+            """
+        } else {
+            let wall = isHeavyLoad ? "00:45:00" : "02:00:00"
+            return """
+            #PBS -l select=1:ncpus=4:mem=32gb:ngpus=1:gpu_model=H200
+            #PBS -l walltime=\(wall)
+            """
+        }
     }
 }
 
@@ -180,6 +222,7 @@ struct PBSJobItem: Codable, Sendable, Identifiable, Equatable {
     var workdir: String?
     var outputPath: String?
     var exitStatus: Int?
+    var fsUsage: Int? = nil         // OpenPBS resources_used.fs_usage (= minutes * ncpus)
     var cpuPercent: Int?
     var maxGpuMemoryUsed: String?   // e.g. "17.52GB"
     var avgGpuUtilization: String?  // e.g. "70%"
@@ -228,31 +271,52 @@ struct PBSJobItem: Codable, Sendable, Identifiable, Equatable {
         TimeFormatting.parseHMS(walltimeRequested)
     }
 
-    var walltimeUsedSeconds: Double? {
+    func walltimeUsedSeconds(referenceDate: Date = Date()) -> Double? {
+        // For active array jobs, track currently running shards rather than already-finished earlier waves
+        if isArray && effectiveState == "R" {
+            let runningElapsed = subjobs
+                .filter { $0.state == "R" }
+                .compactMap { $0.elapsedSeconds(now: referenceDate) }
+            if let subMax = runningElapsed.max(), subMax > 0 {
+                return min(subMax, max(walltimeRequestedSeconds, subMax))
+            }
+        }
         if let used = walltimeUsed {
             let s = TimeFormatting.parseHMS(used)
             if s > 0 { return s }
         }
-        // Fallback for active jobs: compute from startTimeEpoch or running subjobs
+        // Fallback for active jobs before PBS flushes resources_used.walltime
         if effectiveState == "R" {
-            if let subMax = subjobs.compactMap({ $0.elapsedSeconds(now: Date()) }).max(), subMax > 0 {
-                return subMax
+            if let subMax = subjobs.compactMap({ $0.elapsedSeconds(now: referenceDate) }).max(), subMax > 0 {
+                return min(subMax, max(walltimeRequestedSeconds, subMax))
             }
             if let st = startDate {
-                return max(Date().timeIntervalSince(st), 0)
+                return max(referenceDate.timeIntervalSince(st), 0)
             }
         }
         return nil
     }
 
-    var walltimeProgress: Double? {
+    var walltimeUsedSeconds: Double? {
+        walltimeUsedSeconds(referenceDate: Date())
+    }
+
+    func walltimeProgress(referenceDate: Date = Date()) -> Double? {
         let req = walltimeRequestedSeconds
-        guard req > 0, let used = walltimeUsedSeconds else { return nil }
+        guard req > 0, let used = walltimeUsedSeconds(referenceDate: referenceDate) else { return nil }
         return min(max(used / req, 0.0), 1.0)
+    }
+
+    var walltimeProgress: Double? {
+        walltimeProgress(referenceDate: Date())
     }
 
     var shortNumericId: String {
         id.replacingOccurrences(of: "[]", with: "")
+    }
+
+    var numericJobIdValue: Int {
+        Int(shortNumericId) ?? Int.max
     }
 
     var displayIdBadge: String {
@@ -260,6 +324,76 @@ struct PBSJobItem: Codable, Sendable, Identifiable, Equatable {
             return "\(shortNumericId)[\(range)]"
         }
         return id
+    }
+
+    // MARK: Fairshare & Formula Priority Metrics
+
+    /// Real or live-accrued fairshare usage (`fs_usage = floor(minutes) * ncpus`) across standalone or array tasks.
+    func liveFsUsage(referenceDate: Date = Date()) -> Int {
+        if isArray && !subjobs.isEmpty {
+            return subjobs.reduce(0) { $0 + $1.liveFsUsage(ncpus: ncpus, now: referenceDate) }
+        }
+        if let reported = fsUsage {
+            return reported
+        }
+        if effectiveState == "R" || effectiveState == "F" {
+            let elapsed = walltimeUsedSeconds(referenceDate: referenceDate) ?? 0
+            return Int(floor(elapsed / 60.0)) * max(ncpus, 1)
+        }
+        return 0
+    }
+
+    var liveFsUsage: Int {
+        liveFsUsage(referenceDate: Date())
+    }
+
+    /// Upper-bound `fs_usage` if all tasks in this job run for their full requested walltime.
+    var maxPossibleFsUsage: Int {
+        let perTaskMinutes = Int(floor(walltimeRequestedSeconds / 60.0))
+        return perTaskMinutes * max(ncpus, 1) * max(totalArrayTaskCount, 1)
+    }
+
+    /// Current `fs_usage` burn rate (points per hour) contributed by running tasks in this job.
+    var runningBurnRatePerHour: Int {
+        let runningTasks = isArray ? arrayRunningCount : (effectiveState == "R" ? 1 : 0)
+        return max(runningTasks, 0) * max(ncpus, 1) * 60
+    }
+
+    /// Requested memory in GiB for OpenPBS `job_sort_formula` (`mem / 524288kb = 2 * GiB`).
+    var requestedMemoryGB: Double {
+        FairshareFormatting.parseMemoryGB(memRequested)
+    }
+
+    /// Static resource component of Katana `job_sort_formula`: `16 * ncpus + 2 * mem(GB)`.
+    var formulaBaseResourceBonus: Int {
+        let perTask = Double(max(ncpus, 1)) * 16.0 + requestedMemoryGB * 2.0
+        return Int(perTask.rounded())
+    }
+
+    /// Dynamic queue wait component of Katana `job_sort_formula`: `eligible_time(s) / 30`.
+    var formulaEligibleWaitBonus: Int {
+        guard let elig = eligibleTime else { return 0 }
+        return Int((TimeFormatting.parseHMS(elig) / 30.0).rounded())
+    }
+
+    /// Known deterministic bonus in `job_sort_formula` (excluding server-private `5000 * fairshare_factor`).
+    var formulaKnownBonus: Int {
+        formulaBaseResourceBonus + formulaEligibleWaitBonus
+    }
+
+    /// Actionable hint when a finished GPU job requested >=8 CPUs while using <=3.2 cores.
+    var overAllocatedCPUHint: String? {
+        guard effectiveState == "F",
+              ngpus > 0,
+              ncpus >= 8,
+              liveFsUsage >= 120,
+              let pct = cpuPercent,
+              pct > 0,
+              pct <= 320 else {
+            return nil
+        }
+        let savePct = max(Int((100.0 - 400.0 / Double(ncpus)).rounded()), 25)
+        return String(localized: "CPU 峰值仅 \(pct)% · 改设 ncpus=4 可省约 \(savePct)% 公平分")
     }
 
     var localizedReason: String? {
@@ -299,6 +433,7 @@ struct PBSSubjobItem: Codable, Sendable, Identifiable, Equatable {
     var state: String               // R, Q, H, F, E
     var execNode: String?
     var walltimeUsed: String?
+    var fsUsage: Int? = nil
     var startTimeEpoch: Double?
     var exitStatus: Int?
     var comment: String?
@@ -312,6 +447,19 @@ struct PBSSubjobItem: Codable, Sendable, Identifiable, Equatable {
             return max(now.timeIntervalSince1970 - st, 0)
         }
         return nil
+    }
+
+    func liveFsUsage(ncpus: Int, now: Date = Date()) -> Int {
+        if let reported = fsUsage {
+            return reported
+        }
+        if state == "R", let elapsed = elapsedSeconds(now: now), elapsed > 0 {
+            return Int(floor(elapsed / 60.0)) * max(ncpus, 1)
+        }
+        if state == "F", let used = walltimeUsed {
+            return Int(floor(TimeFormatting.parseHMS(used) / 60.0)) * max(ncpus, 1)
+        }
+        return 0
     }
 }
 
@@ -340,6 +488,10 @@ struct PipelineNode: Identifiable, Sendable, Equatable {
 }
 
 enum PipelineBuilder {
+    private static func numericId(_ idStr: String) -> Int {
+        Int(idStr.replacingOccurrences(of: "[]", with: "")) ?? Int.max
+    }
+
     static func buildPipelines(from jobs: [PBSJobItem]) -> [JobPipeline] {
         guard !jobs.isEmpty else { return [] }
         let byId = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
@@ -361,37 +513,53 @@ enum PipelineBuilder {
             }
         }
 
-        // Roots are jobs whose upstream parent is not among activeJobs
+        // Roots are jobs whose upstream parent is not among activeJobs (numeric sort prevents 10M ID rollover bugs)
         let roots = jobs.filter { !hasActiveParent.contains($0.id) }.sorted { a, b in
             let rankA = stateSortRank(a.effectiveState)
             let rankB = stateSortRank(b.effectiveState)
             if rankA != rankB { return rankA < rankB }
-            return a.shortNumericId < b.shortNumericId
+            return a.numericJobIdValue < b.numericJobIdValue
         }
 
         var visited: Set<String> = []
         var pipelines: [JobPipeline] = []
+        var branchQueue: [(startId: String, incomingRelation: String?)] = roots.map { ($0.id, nil) }
 
-        for root in roots {
+        while !branchQueue.isEmpty {
+            let seed = branchQueue.removeFirst()
+            guard !visited.contains(seed.startId) else { continue }
+
             var chain: [PipelineNode] = []
-            func dfs(_ currentId: String, relation: String?) {
-                guard !visited.contains(currentId), let job = byId[currentId] else { return }
-                visited.insert(currentId)
-                chain.append(PipelineNode(job: job, incomingRelation: relation))
-                let kids = (childrenMap[currentId] ?? []).sorted { $0.0 < $1.0 }
-                for (kidId, rel) in kids {
-                    dfs(kidId, relation: rel)
+            var currentOpt: (id: String, rel: String?)? = (id: seed.startId, rel: seed.incomingRelation)
+
+            while let curr = currentOpt {
+                guard !visited.contains(curr.id), let job = byId[curr.id] else { break }
+                visited.insert(curr.id)
+                chain.append(PipelineNode(job: job, incomingRelation: curr.rel))
+
+                let kids = (childrenMap[curr.id] ?? [])
+                    .filter { !visited.contains($0.0) }
+                    .sorted { numericId($0.0) < numericId($1.0) }
+
+                if let primary = kids.first {
+                    currentOpt = (primary.0, primary.1)
+                    // Forked parallel branches become distinct pipelines instead of flattening into a false single chain
+                    for extra in kids.dropFirst() {
+                        branchQueue.append((extra.0, extra.1))
+                    }
+                } else {
+                    currentOpt = nil
                 }
             }
-            dfs(root.id, relation: nil)
+
             if !chain.isEmpty {
                 let title = derivePipelineTitle(from: chain.map(\.job.jobName))
-                pipelines.append(JobPipeline(id: root.id, title: title, nodes: chain))
+                pipelines.append(JobPipeline(id: chain[0].job.id, title: title, nodes: chain))
             }
         }
 
         // Catch any cycles or orphans
-        for job in jobs where !visited.contains(job.id) {
+        for job in jobs.sorted(by: { $0.numericJobIdValue < $1.numericJobIdValue }) where !visited.contains(job.id) {
             visited.insert(job.id)
             pipelines.append(
                 JobPipeline(
@@ -461,16 +629,24 @@ struct GPUNodeItem: Codable, Sendable, Identifiable, Equatable {
 
     var isOfflineOrReserved: Bool {
         let s = state.lowercased()
-        return s.contains("offline") || s.contains("down") || s.contains("resv")
+        return s.contains("offline")
+            || s.contains("down")
+            || s.contains("resv")
+            || s.contains("job-exclusive")
+            || s.contains("stale")
+            || s.contains("provisioning")
     }
 
+    /// Free GPUs that actually have sufficient free host CPUs (>=4) and RAM (>=31 GiB) to start a standard job.
     var freeAllocatableGPUs: Int {
         guard !isOfflineOrReserved else { return 0 }
-        // Also ensure CPU and Mem aren't completely exhausted
-        if ncpusUsed >= ncpusTotal || (memTotalBytes - memUsedBytes) < 536_870_912 {
-            return 0
-        }
-        return max(ngpusTotal - ngpusUsed, 0)
+        let rawFreeGPUs = max(ngpusTotal - ngpusUsed, 0)
+        guard rawFreeGPUs > 0 else { return 0 }
+        let freeCPUs = max(ncpusTotal - ncpusUsed, 0)
+        let freeMemBytes = max(memTotalBytes - memUsedBytes, 0)
+        let maxByCPU = freeCPUs / 4
+        let maxByMem = Int(freeMemBytes / 33_285_996_544) // 31 GiB
+        return min(rawFreeGPUs, maxByCPU, maxByMem)
     }
 }
 
@@ -598,5 +774,137 @@ enum TimeFormatting {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm"
         return fmt.string(from: date)
+    }
+}
+
+// MARK: - Fairshare Ledger & Summary Models
+
+enum FairshareLoadTier: String, Codable, Sendable, Equatable {
+    case light      // < 2,400 decayed pts (< 10 4-core GPU-hours)
+    case moderate   // 2,400 ..< 12,000 decayed pts (10–50 4-core GPU-hours)
+    case heavy      // >= 12,000 decayed pts (>= 50 4-core GPU-hours)
+
+    var label: String {
+        switch self {
+        case .light: return String(localized: "充沛")
+        case .moderate: return String(localized: "正常")
+        case .heavy: return String(localized: "偏紧")
+        }
+    }
+}
+
+struct FairshareLedgerEntry: Codable, Sendable, Equatable, Identifiable {
+    var id: String { "\(username):\(jobId)" }
+    var username: String
+    var jobId: String
+    var jobName: String
+    var finishedEpoch: Double
+    var fsUsage: Int
+    var ncpus: Int
+    var ngpus: Int
+    var totalTasks: Int
+}
+
+struct FairshareSummary: Sendable, Equatable {
+    static let windowSeconds: Double = 14.0 * 86_400.0
+    static let halfLifeSeconds: Double = 3.5 * 86_400.0   // 84h half-life -> 6.25% residual at 14d
+
+    /// Finished jobs within the past 24h plus live usage of running jobs
+    var usage24h: Int
+    /// Live usage accrued so far by currently running (R) jobs
+    var activeRunningUsage: Int
+    /// Current burn rate (points/hour) from running tasks
+    var burnRatePerHour: Int
+    /// Exponentially decayed 14-day personal load
+    var decayedLoad14d: Int
+    /// Number of finished job entries stored in the 14-day local ledger for this user
+    var archivedJobCount14d: Int
+
+    /// Equivalent hours of a standard `ncpus=4` GPU job (`240` fs_usage/hour)
+    var equivalentFourCoreGPUHours24h: Double {
+        Double(usage24h) / 240.0
+    }
+
+    var loadTier: FairshareLoadTier {
+        if decayedLoad14d < 2_400 {
+            return .light
+        } else if decayedLoad14d < 12_000 {
+            return .moderate
+        } else {
+            return .heavy
+        }
+    }
+
+    static func compute(snapshot: ClusterSnapshot, ledger: [FairshareLedgerEntry]) -> FairshareSummary {
+        let refEpoch = snapshot.fetchedAt.timeIntervalSince1970
+        let activeIds = Set(snapshot.activeJobs.map(\.id))
+
+        let activeRunning = snapshot.activeJobs.reduce(0) { acc, job in
+            guard job.effectiveState == "R" || job.arrayRunningCount > 0 else { return acc }
+            return acc + job.liveFsUsage(referenceDate: snapshot.fetchedAt)
+        }
+        let burnRate = snapshot.activeJobs.reduce(0) { $0 + $1.runningBurnRatePerHour }
+
+        // Merge ledger entries for this user with any recentFinishedJobs in the snapshot
+        var byJobId: [String: (epoch: Double, fsUsage: Int)] = [:]
+        for entry in ledger where entry.username == snapshot.username && !activeIds.contains(entry.jobId) {
+            let age = refEpoch - entry.finishedEpoch
+            if age <= windowSeconds {
+                byJobId[entry.jobId] = (entry.finishedEpoch, entry.fsUsage)
+            }
+        }
+        for fin in snapshot.recentFinishedJobs where !activeIds.contains(fin.id) {
+            let ep = fin.finishedTimeEpoch ?? refEpoch
+            if (refEpoch - ep) <= windowSeconds {
+                let usage = fin.liveFsUsage(referenceDate: snapshot.fetchedAt)
+                if let existing = byJobId[fin.id] {
+                    byJobId[fin.id] = (ep, max(existing.fsUsage, usage))
+                } else {
+                    byJobId[fin.id] = (ep, usage)
+                }
+            }
+        }
+
+        var finished24h = 0
+        var decayedSum = Double(activeRunning)
+        for (_, record) in byJobId {
+            let age = max(refEpoch - record.epoch, 0)
+            if age <= 86_400.0 {
+                finished24h += record.fsUsage
+            }
+            let weight = pow(0.5, age / halfLifeSeconds)
+            decayedSum += Double(record.fsUsage) * weight
+        }
+
+        return FairshareSummary(
+            usage24h: finished24h + activeRunning,
+            activeRunningUsage: activeRunning,
+            burnRatePerHour: burnRate,
+            decayedLoad14d: Int(decayedSum.rounded()),
+            archivedJobCount14d: byJobId.count
+        )
+    }
+}
+
+enum FairshareFormatting {
+    private static let intFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.maximumFractionDigits = 0
+        return f
+    }()
+
+    static func formatPoints(_ value: Int) -> String {
+        intFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    static func parseMemoryGB(_ raw: String) -> Double {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasSuffix("tb"), let v = Double(s.dropLast(2)) { return v * 1024.0 }
+        if s.hasSuffix("gb"), let v = Double(s.dropLast(2)) { return v }
+        if s.hasSuffix("mb"), let v = Double(s.dropLast(2)) { return v / 1024.0 }
+        if s.hasSuffix("kb"), let v = Double(s.dropLast(2)) { return v / 1_048_576.0 }
+        if s.hasSuffix("b"), let v = Double(s.dropLast(1)) { return v / 1_073_741_824.0 }
+        return Double(s) ?? 0
     }
 }

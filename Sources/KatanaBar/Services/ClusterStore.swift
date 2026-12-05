@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SwiftUI
@@ -20,10 +21,12 @@ enum ConnectionState: Equatable, Sendable {
 
 @MainActor
 final class ClusterStore: ObservableObject {
+    nonisolated static let externalRefreshNotificationName = Notification.Name("au.edu.unsw.katanabar.refresh")
     static let shared = ClusterStore(settings: AppSettings.shared)
 
     @Published private(set) var snapshot: ClusterSnapshot?
     @Published private(set) var pipelines: [JobPipeline] = []
+    @Published private(set) var fairshareSummary: FairshareSummary?
     @Published private(set) var connectionState: ConnectionState = .idle
     @Published private(set) var isRefreshing: Bool = false
     @Published private(set) var lastError: String?
@@ -36,24 +39,83 @@ final class ClusterStore: ObservableObject {
     let settings: AppSettings
     private let collector = SSHCollectorService()
     private var timerTask: Task<Void, Never>?
-    private var settingsCancellable: AnyCancellable?
+    private var refreshTask: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var previousJobStates: [String: String] = [:]
     private var hasSeededPreviousStates = false
+    private var fairshareLedger: [FairshareLedgerEntry] = []
+    private var requestGeneration: UInt64 = 0
+    private var isSystemSleeping = false
+    private var authCircuitTripped = false
 
     init(settings: AppSettings) {
         self.settings = settings
+        loadFairshareLedger()
         loadCachedSnapshot()
         NotificationService.shared.requestPermissionIfNeeded()
 
-        settingsCancellable = settings.$refreshIntervalSeconds
+        settings.$refreshIntervalSeconds
             .removeDuplicates()
             .sink { [weak self] newInterval in
                 self?.restartTimer(intervalSeconds: newInterval)
             }
+            .store(in: &cancellables)
 
+        settings.$sshHostAlias
+            .dropFirst()
+            .removeDuplicates()
+            .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.authCircuitTripped = false
+                Task { await self.refreshNow(manual: true) }
+            }
+            .store(in: &cancellables)
+
+        setupSleepWakeObservers()
         restartTimer(intervalSeconds: settings.refreshIntervalSeconds)
         Task {
             await refreshNow()
+        }
+    }
+
+    private func setupSleepWakeObservers() {
+        let wsnc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isSystemSleeping = true
+                    self.timerTask?.cancel()
+                    self.refreshTask?.cancel()
+                    SSHProcessRunner.resetControlMaster(hostAlias: self.settings.sshHostAlias, socketPrefix: "katanabar-cm")
+                }
+            }
+        )
+        workspaceObservers.append(
+            wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isSystemSleeping = false
+                    self.restartTimer(intervalSeconds: self.settings.refreshIntervalSeconds)
+                    Task {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        guard !self.isSystemSleeping else { return }
+                        await self.refreshNow()
+                    }
+                }
+            }
+        )
+        DistributedNotificationCenter.default().addObserver(
+            forName: Self.externalRefreshNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isSystemSleeping else { return }
+                Task { await self.refreshNow(manual: true) }
+            }
         }
     }
 
@@ -126,7 +188,7 @@ final class ClusterStore: ObservableObject {
 
     func restartTimer(intervalSeconds: Int) {
         timerTask?.cancel()
-        guard intervalSeconds > 0 else { return }
+        guard intervalSeconds > 0, !isSystemSleeping, !authCircuitTripped else { return }
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(intervalSeconds))
@@ -136,41 +198,78 @@ final class ClusterStore: ObservableObject {
         }
     }
 
-    func refreshNow() async {
-        guard !isRefreshing else { return }
+    func refreshNow(manual: Bool = false) async {
+        if manual {
+            authCircuitTripped = false
+            refreshTask?.cancel()
+            if timerTask == nil && settings.refreshIntervalSeconds > 0 {
+                restartTimer(intervalSeconds: settings.refreshIntervalSeconds)
+            }
+        } else {
+            guard !isRefreshing, !isSystemSleeping, !authCircuitTripped else { return }
+        }
+
+        requestGeneration &+= 1
+        let myGen = requestGeneration
         isRefreshing = true
-        let prevOnline = connectionState.isOnline
-        if prevOnline {
+        if connectionState.isOnline {
             connectionState = .refreshing
         }
 
-        do {
-            let fresh = try await collector.fetchClusterSnapshot(
-                hostAlias: settings.sshHostAlias,
-                useControlMaster: settings.useSSHControlMaster
-            )
-            handleStateTransitions(newSnapshot: fresh)
-            self.snapshot = fresh
-            self.pipelines = PipelineBuilder.buildPipelines(from: fresh.activeJobs)
-            self.connectionState = .online
-            self.lastError = nil
-            saveCachedSnapshot(fresh)
-
-            if selectedLogPath == nil, let firstLog = fresh.recentLogs.first {
-                selectedLogPath = firstLog.path
+        let hostAlias = settings.sshHostAlias
+        let useCM = settings.useSSHControlMaster
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if myGen == self.requestGeneration {
+                    self.isRefreshing = false
+                    if case .refreshing = self.connectionState {
+                        self.connectionState = self.snapshot != nil ? .online : .idle
+                    }
+                }
             }
-        } catch {
-            let msg = error.localizedDescription
-            self.lastError = msg
-            self.connectionState = .offline(reason: msg)
-        }
 
-        isRefreshing = false
+            do {
+                let fresh = try await self.collector.fetchClusterSnapshot(
+                    hostAlias: hostAlias,
+                    useControlMaster: useCM
+                )
+                guard myGen == self.requestGeneration else { return }
+                self.handleStateTransitions(newSnapshot: fresh)
+                self.upsertFairshareLedger(from: fresh)
+                self.snapshot = fresh
+                self.pipelines = PipelineBuilder.buildPipelines(from: fresh.activeJobs)
+                self.fairshareSummary = FairshareSummary.compute(snapshot: fresh, ledger: self.fairshareLedger)
+                self.connectionState = .online
+                self.lastError = nil
+                self.saveCachedSnapshot(fresh)
+
+                if let sel = self.selectedLogPath, fresh.recentLogs.contains(where: { $0.path == sel }) {
+                    // keep valid selection
+                } else {
+                    self.selectedLogPath = fresh.recentLogs.first?.path
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard myGen == self.requestGeneration else { return }
+                if let ce = error as? CollectorError, ce.isAuthenticationFailure {
+                    self.authCircuitTripped = true
+                    self.timerTask?.cancel()
+                }
+                let msg = error.localizedDescription
+                self.lastError = msg
+                self.connectionState = .offline(reason: msg)
+            }
+        }
+        refreshTask = task
+        await task.value
     }
 
     func loadLogTail(for path: String) async {
         selectedLogPath = path
         isLoadingLog = true
+        defer { isLoadingLog = false }
         do {
             let content = try await collector.fetchLogTail(
                 hostAlias: settings.sshHostAlias,
@@ -187,22 +286,31 @@ final class ClusterStore: ObservableObject {
         } catch {
             self.logContent = String(localized: "读取日志失败：\(error.localizedDescription)")
         }
-        isLoadingLog = false
     }
 
     func findBestLogForJob(_ job: PBSJobItem) -> LogFileEntry? {
         guard let snap = snapshot else { return nil }
-        // Match by jobName prefix first (e.g. train_s1_p1 -> train_s1_p1_idx0.live.log)
-        if let exact = snap.recentLogs.first(where: { $0.name.contains(job.jobName) }) {
+        let jName = job.jobName
+        let numId = job.shortNumericId
+
+        // 1. Exact boundary match on jobName (prevents train_p1 from matching train_p10)
+        if let exact = snap.recentLogs.first(where: { entry in
+            entry.name == jName
+                || entry.name.hasPrefix("\(jName)_")
+                || entry.name.hasPrefix("\(jName).")
+        }) {
             return exact
         }
-        if let byId = snap.recentLogs.first(where: { $0.name.contains(job.shortNumericId) }) {
+        // 2. Match by numeric PBS Job ID (.o9907998 / .e9907998 / _9907998)
+        if !numId.isEmpty, let byId = snap.recentLogs.first(where: { entry in
+            entry.name.contains(".o\(numId)")
+                || entry.name.contains(".e\(numId)")
+                || entry.name.contains("_\(numId)")
+        }) {
             return byId
         }
-        if let wd = job.workdir, let sameDir = snap.recentLogs.first(where: { $0.path.hasPrefix(wd) }) {
-            return sameDir
-        }
-        return snap.recentLogs.first
+        // Do not link unstarted Q/H jobs or unrelated finished jobs to another project's log
+        return nil
     }
 
     // MARK: - Notifications on Job Transitions
@@ -255,11 +363,19 @@ final class ClusterStore: ObservableObject {
 
     // MARK: - Disk Cache (Offline Resilience)
 
-    private var cacheFileURL: URL {
+    private var appSupportDirectoryURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("KatanaBar", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("latest_snapshot.json")
+        return dir
+    }
+
+    private var cacheFileURL: URL {
+        appSupportDirectoryURL.appendingPathComponent("latest_snapshot.json")
+    }
+
+    private var ledgerFileURL: URL {
+        appSupportDirectoryURL.appendingPathComponent("fs_usage_ledger.json")
     }
 
     private func saveCachedSnapshot(_ snap: ClusterSnapshot) {
@@ -275,5 +391,50 @@ final class ClusterStore: ObservableObject {
         }
         self.snapshot = cached
         self.pipelines = PipelineBuilder.buildPipelines(from: cached.activeJobs)
+        self.fairshareSummary = FairshareSummary.compute(snapshot: cached, ledger: self.fairshareLedger)
+    }
+
+    private func loadFairshareLedger() {
+        guard let data = try? Data(contentsOf: ledgerFileURL),
+              let decoded = try? JSONDecoder().decode([FairshareLedgerEntry].self, from: data) else {
+            return
+        }
+        self.fairshareLedger = decoded
+    }
+
+    private func upsertFairshareLedger(from snap: ClusterSnapshot) {
+        let refEpoch = snap.fetchedAt.timeIntervalSince1970
+        let cutoff = refEpoch - FairshareSummary.windowSeconds
+        var map: [String: FairshareLedgerEntry] = [:]
+
+        for entry in fairshareLedger where entry.finishedEpoch >= cutoff {
+            map[entry.id] = entry
+        }
+
+        for fin in snap.recentFinishedJobs {
+            let finEpoch = fin.finishedTimeEpoch ?? refEpoch
+            guard finEpoch >= cutoff else { continue }
+            let usage = fin.liveFsUsage(referenceDate: snap.fetchedAt)
+            let key = "\(snap.username):\(fin.id)"
+            let updatedUsage = max(map[key]?.fsUsage ?? 0, usage)
+            map[key] = FairshareLedgerEntry(
+                username: snap.username,
+                jobId: fin.id,
+                jobName: fin.jobName,
+                finishedEpoch: finEpoch,
+                fsUsage: updatedUsage,
+                ncpus: fin.ncpus,
+                ngpus: fin.ngpus,
+                totalTasks: fin.totalArrayTaskCount
+            )
+        }
+
+        let sorted = map.values.sorted { $0.finishedEpoch > $1.finishedEpoch }
+        if sorted != fairshareLedger {
+            fairshareLedger = sorted
+            if let data = try? JSONEncoder().encode(sorted) {
+                try? data.write(to: ledgerFileURL, options: .atomic)
+            }
+        }
     }
 }

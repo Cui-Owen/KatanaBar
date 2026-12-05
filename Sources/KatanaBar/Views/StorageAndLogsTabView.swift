@@ -46,7 +46,7 @@ struct StorageAndLogsTabView: View {
                     CapacityBar(fraction: pct, tint: tint)
                 }
                 .padding(.vertical, 8)
-                .help(String(localized: "\(q.mountPath) · 已用 \(Int((pct * 100).rounded()))%") + (pct >= 0.78 ? String(localized: "，写满会中断训练") : ""))
+                .floatingHelp(String(localized: "\(q.mountPath) · 已用 \(Int((pct * 100).rounded()))%") + (pct >= 0.78 ? String(localized: "，写满会中断训练") : ""))
             }
         }
     }
@@ -79,7 +79,7 @@ struct StorageAndLogsTabView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 220, alignment: .trailing)
                 .fixedSize(horizontal: false, vertical: true)
-                .help("\(current.projectName) / \(current.name)")
+                .floatingHelp("\(current.projectName) / \(current.name)")
                 .accessibilityLabel("日志文件")
 
                 iconButton("doc.on.doc", label: String(localized: "复制日志内容")) {
@@ -106,7 +106,7 @@ struct StorageAndLogsTabView: View {
         }
         .buttonStyle(.borderless)
         .foregroundStyle(.secondary)
-        .help(label)
+        .floatingHelp(label)
         .accessibilityLabel(label)
     }
 
@@ -152,12 +152,16 @@ struct StorageAndLogsTabView: View {
                     .strokeBorder(Color.groupStroke, lineWidth: 0.5)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .help(refreshIntervalSeconds > 0 ? String(localized: "最后 90 行 · 每 \(refreshIntervalSeconds) 秒刷新") : String(localized: "最后 90 行 · 手动刷新"))
+            .floatingHelp(refreshIntervalSeconds > 0 ? String(localized: "最后 90 行 · 每 \(refreshIntervalSeconds) 秒刷新") : String(localized: "最后 90 行 · 手动刷新"))
             .onAppear {
                 let target = store.selectedLogPath ?? logs[0].path
                 if store.logContent.isEmpty && !store.isLoadingLog {
                     Task { await store.loadLogTail(for: target) }
                 }
+            }
+            .onChange(of: store.snapshot?.fetchedAt) { _, _ in
+                guard !store.isLoadingLog, let target = store.selectedLogPath ?? logs.first?.path else { return }
+                Task { await store.loadLogTail(for: target) }
             }
         }
     }

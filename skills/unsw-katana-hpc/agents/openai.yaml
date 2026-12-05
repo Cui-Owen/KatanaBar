@@ -1,0 +1,4 @@
+interface:
+  display_name: "UNSW Katana HPC"
+  short_description: "Queue strategy, quota guardrails, and offline PBS workflow for UNSW Katana"
+  default_prompt: "Use $unsw-katana-hpc to plan, upload, configure, or submit jobs on UNSW Katana."

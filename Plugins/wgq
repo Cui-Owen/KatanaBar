@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""
+wgq — Lightweight single-GPU sequential task queue for local Linux/WSL2 workstations.
+Pure Python 3 standard library. Uses flock-serialized JSON state in ~/.local/state/wgq/
+and spawns an on-demand background worker that exits automatically once the queue drains.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path(os.environ.get("WGQ_STATE_DIR", os.path.expanduser("~/.local/state/wgq")))
+LOG_DIR = STATE_DIR / "logs"
+QUEUE_FILE = STATE_DIR / "queue.json"
+QUEUE_LOCK = STATE_DIR / "queue.lock"
+WORKER_LOCK = STATE_DIR / "worker.lock"
+
+
+def ensure_dirs() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@contextlib.contextmanager
+def locked_queue():
+    ensure_dirs()
+    with open(QUEUE_LOCK, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            if QUEUE_FILE.exists():
+                try:
+                    data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {"next_id": 1, "tasks": []}
+            else:
+                data = {"next_id": 1, "tasks": []}
+            yield data
+            tmp = QUEUE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(QUEUE_FILE)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def sanitize_slug(s: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", s.strip())
+    return slug[:40] or "task"
+
+
+def derive_name(cmd_str: str) -> str:
+    tokens = cmd_str.strip().split()
+    if not tokens:
+        return "task"
+    for i, tok in enumerate(tokens):
+        if tok == "-m" and i + 1 < len(tokens):
+            return tokens[i + 1].split(".")[-1]
+        if tok.endswith(".py") or tok.endswith(".sh"):
+            return os.path.basename(tok)
+    base = os.path.basename(tokens[0])
+    if base in ("uv", "python", "python3", "bash", "sh") and len(tokens) > 1:
+        return sanitize_slug("_".join(tokens[:3]))
+    return sanitize_slug(base)
+
+
+def spawn_worker_if_needed() -> None:
+    ensure_dirs()
+    # Probe if worker already holds WORKER_LOCK
+    with open(WORKER_LOCK, "a+", encoding="utf-8") as wf:
+        try:
+            fcntl.flock(wf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(wf.fileno(), fcntl.LOCK_UN)
+        except BlockingIOError:
+            return  # Worker already active
+
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_worker"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def reconcile_stale_running(data: dict) -> None:
+    # Check if worker lock is free; if free, any task marked 'R' whose pid is dead crashed unexpectedly
+    worker_active = False
+    with open(WORKER_LOCK, "a+", encoding="utf-8") as wf:
+        try:
+            fcntl.flock(wf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(wf.fileno(), fcntl.LOCK_UN)
+        except BlockingIOError:
+            worker_active = True
+
+    if not worker_active:
+        now = time.time()
+        for t in data.get("tasks", []):
+            if t.get("state") == "R" and not pid_alive(t.get("pid")):
+                t["state"] = "F"
+                t["exit_status"] = t.get("exit_status") if t.get("exit_status") is not None else -1
+                t["finished_at"] = t.get("finished_at") or now
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    raw_cmd = " ".join(args.command).strip()
+    if raw_cmd.startswith("-- "):
+        raw_cmd = raw_cmd[3:].strip()
+    elif raw_cmd == "--":
+        raw_cmd = ""
+    if not raw_cmd:
+        sys.stderr.write("Error: empty command\n")
+        return 1
+
+    workdir = os.path.abspath(os.path.expanduser(args.workdir or os.getcwd()))
+    name = args.name.strip() if args.name else derive_name(raw_cmd)
+
+    with locked_queue() as data:
+        tid = int(data.get("next_id", 1))
+        data["next_id"] = tid + 1
+        log_path = str(LOG_DIR / f"{tid:04d}_{sanitize_slug(name)}.log")
+        task = {
+            "id": tid,
+            "name": name,
+            "command": raw_cmd,
+            "workdir": workdir,
+            "state": "H" if args.hold else "Q",
+            "created_at": time.time(),
+            "started_at": None,
+            "finished_at": None,
+            "pid": None,
+            "exit_status": None,
+            "log_path": log_path,
+        }
+        tasks = data.setdefault("tasks", [])
+        if args.top:
+            # Insert before the first Q/H item
+            insert_idx = next((i for i, x in enumerate(tasks) if x["state"] in ("Q", "H")), len(tasks))
+            tasks.insert(insert_idx, task)
+        else:
+            tasks.append(task)
+
+    if not args.hold:
+        spawn_worker_if_needed()
+
+    if args.json:
+        print(json.dumps(task, ensure_ascii=False))
+    else:
+        print(f"Enqueued #{tid}: {name} [{task['state']}]")
+    return 0
+
+
+def cmd_move(args: argparse.Namespace) -> int:
+    tid = args.id
+    direction = args.direction
+    with locked_queue() as data:
+        tasks = data.get("tasks", [])
+        pending_indices = [i for i, t in enumerate(tasks) if t["state"] in ("Q", "H")]
+        pos_in_pending = next((p for p, idx in enumerate(pending_indices) if tasks[idx]["id"] == tid), None)
+        if pos_in_pending is None:
+            sys.stderr.write(f"Task #{tid} is not in pending queue\n")
+            return 1
+
+        cur_idx = pending_indices[pos_in_pending]
+        if direction == "up" and pos_in_pending > 0:
+            swap_idx = pending_indices[pos_in_pending - 1]
+            tasks[cur_idx], tasks[swap_idx] = tasks[swap_idx], tasks[cur_idx]
+        elif direction == "down" and pos_in_pending < len(pending_indices) - 1:
+            swap_idx = pending_indices[pos_in_pending + 1]
+            tasks[cur_idx], tasks[swap_idx] = tasks[swap_idx], tasks[cur_idx]
+        elif direction == "top" and pos_in_pending > 0:
+            item = tasks.pop(cur_idx)
+            first_pending = next((i for i, t in enumerate(tasks) if t["state"] in ("Q", "H")), len(tasks))
+            tasks.insert(first_pending, item)
+        elif direction == "bottom" and pos_in_pending < len(pending_indices) - 1:
+            item = tasks.pop(cur_idx)
+            tasks.append(item)
+    return 0
+
+
+def cmd_state_change(tid: int, action: str) -> int:
+    should_spawn = False
+    kill_pid = None
+
+    with locked_queue() as data:
+        reconcile_stale_running(data)
+        tasks = data.get("tasks", [])
+        target = next((t for t in tasks if t["id"] == tid), None)
+        if not target:
+            sys.stderr.write(f"Task #{tid} not found\n")
+            return 1
+
+        st = target["state"]
+        if action == "hold" and st == "Q":
+            target["state"] = "H"
+        elif action == "resume" and st == "H":
+            target["state"] = "Q"
+            should_spawn = True
+        elif action == "cancel":
+            if st in ("Q", "H"):
+                tasks.remove(target)
+            elif st == "R":
+                kill_pid = target.get("pid")
+                target["exit_status"] = 130
+
+    if kill_pid and pid_alive(kill_pid):
+        pgid = None
+        try:
+            pgid = os.getpgid(kill_pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(kill_pid, signal.SIGTERM)
+            except Exception:
+                pass
+
+        deadline = time.time() + 2.0
+        while time.time() < deadline and pid_alive(kill_pid):
+            time.sleep(0.1)
+        if pid_alive(kill_pid):
+            try:
+                if pgid:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.kill(kill_pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    if should_spawn:
+        spawn_worker_if_needed()
+    return 0
+
+
+def cmd_clear(_args: argparse.Namespace) -> int:
+    with locked_queue() as data:
+        reconcile_stale_running(data)
+        data["tasks"] = [t for t in data.get("tasks", []) if t["state"] != "F"]
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    has_queued = False
+    with locked_queue() as data:
+        reconcile_stale_running(data)
+        # Keep only the most recent 25 finished tasks to prevent unbounded growth
+        finished = [t for t in data.get("tasks", []) if t["state"] == "F"]
+        if len(finished) > 25:
+            drop_ids = {t["id"] for t in sorted(finished, key=lambda x: x.get("finished_at") or 0)[:-25]}
+            data["tasks"] = [t for t in data["tasks"] if t["id"] not in drop_ids]
+        tasks = list(data.get("tasks", []))
+        has_queued = any(t["state"] == "Q" for t in tasks) and not any(t["state"] == "R" for t in tasks)
+
+    if has_queued:
+        spawn_worker_if_needed()
+
+    if args.json:
+        print(json.dumps({"tasks": tasks}, ensure_ascii=False))
+        return 0
+
+    if not tasks:
+        print("Queue is empty.")
+        return 0
+
+    q_pos = 0
+    for t in tasks:
+        st = t["state"]
+        pos_str = "-"
+        if st in ("Q", "H"):
+            q_pos += 1
+            pos_str = f"#{q_pos}"
+        print(f"{t['id']:>4}  {pos_str:<3}  [{st}]  {t['name']:<24}  {t['command']}")
+    return 0
+
+
+def run_worker() -> int:
+    ensure_dirs()
+    wf = open(WORKER_LOCK, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(wf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+
+    try:
+        while True:
+            chosen = None
+            with locked_queue() as data:
+                reconcile_stale_running(data)
+                for t in data.get("tasks", []):
+                    if t["state"] == "Q":
+                        t["state"] = "R"
+                        t["started_at"] = time.time()
+                        chosen = dict(t)
+                        break
+
+            if not chosen:
+                break
+
+            tid = chosen["id"]
+            log_path = chosen["log_path"]
+            workdir = chosen["workdir"] if os.path.isdir(chosen["workdir"]) else os.path.expanduser("~")
+
+            env = os.environ.copy()
+            local_bin = os.path.expanduser("~/.local/bin")
+            if local_bin not in env.get("PATH", ""):
+                env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+
+            with open(log_path, "a", encoding="utf-8") as logf:
+                header = (
+                    f"=== [wgq #{tid}] {chosen['name']} ===\n"
+                    f"Started: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    f"Workdir: {workdir}\n"
+                    f"Command: {chosen['command']}\n"
+                    f"========================================\n"
+                )
+                logf.write(header)
+                logf.flush()
+
+                proc = subprocess.Popen(
+                    ["/bin/bash", "-lc", chosen["command"]],
+                    cwd=workdir,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+
+                with locked_queue() as data:
+                    for t in data.get("tasks", []):
+                        if t["id"] == tid:
+                            t["pid"] = proc.pid
+                            break
+
+                rc = proc.wait()
+                logf.write(f"\n=== [wgq #{tid}] Finished (exit {rc}) at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+                logf.flush()
+
+            with locked_queue() as data:
+                for t in data.get("tasks", []):
+                    if t["id"] == tid:
+                        t["state"] = "F"
+                        t["pid"] = None
+                        if t.get("exit_status") is None:
+                            t["exit_status"] = rc
+                        t["finished_at"] = time.time()
+                        break
+    finally:
+        fcntl.flock(wf.fileno(), fcntl.LOCK_UN)
+        wf.close()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="wgq", description="Lightweight local single-GPU sequential task queue")
+    sub = parser.add_subparsers(dest="subcmd")
+
+    p_add = sub.add_parser("add", help="Enqueue a command")
+    p_add.add_argument("-n", "--name", help="Short task label")
+    p_add.add_argument("-d", "--workdir", help="Working directory")
+    p_add.add_argument("--hold", action="store_true", help="Enqueue in held state")
+    p_add.add_argument("--top", action="store_true", help="Insert at top of queue")
+    p_add.add_argument("--json", action="store_true", help="Output JSON")
+    p_add.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (after --)")
+
+    p_ls = sub.add_parser("ls", aliases=["list", "status"], help="Show queue")
+    p_ls.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_mv = sub.add_parser("move", help="Reorder a queued task")
+    p_mv.add_argument("id", type=int)
+    p_mv.add_argument("direction", choices=["up", "down", "top", "bottom"])
+
+    p_hold = sub.add_parser("hold", help="Hold a queued task")
+    p_hold.add_argument("id", type=int)
+
+    p_res = sub.add_parser("resume", help="Resume a held task")
+    p_res.add_argument("id", type=int)
+
+    p_can = sub.add_parser("cancel", aliases=["rm", "kill"], help="Cancel/terminate a task")
+    p_can.add_argument("id", type=int)
+
+    sub.add_parser("clear", help="Clear finished tasks from history")
+    sub.add_parser("_worker", help=argparse.SUPPRESS)
+
+    args = parser.parse_args()
+    if args.subcmd in (None, "ls", "list", "status"):
+        if not hasattr(args, "json"):
+            args.json = False
+        return cmd_status(args)
+    if args.subcmd == "add":
+        return cmd_add(args)
+    if args.subcmd == "move":
+        return cmd_move(args)
+    if args.subcmd == "hold":
+        return cmd_state_change(args.id, "hold")
+    if args.subcmd == "resume":
+        return cmd_state_change(args.id, "resume")
+    if args.subcmd in ("cancel", "rm", "kill"):
+        return cmd_state_change(args.id, "cancel")
+    if args.subcmd == "clear":
+        return cmd_clear(args)
+    if args.subcmd == "_worker":
+        return run_worker()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

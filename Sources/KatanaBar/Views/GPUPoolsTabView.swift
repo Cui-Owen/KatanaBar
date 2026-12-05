@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum NodeFilterOption: String, CaseIterable, Identifiable, TitledOption {
@@ -20,7 +21,9 @@ enum NodeFilterOption: String, CaseIterable, Identifiable, TitledOption {
 
 struct GPUPoolsTabView: View {
     let snapshot: ClusterSnapshot?
+    var fairshare: FairshareSummary? = nil
     @State private var nodeFilter: NodeFilterOption = .freeOnly
+    @State private var copiedPBS: Bool = false
 
     var body: some View {
         ScrollView {
@@ -53,15 +56,31 @@ struct GPUPoolsTabView: View {
 
     private func strategyHint(snapshot: ClusterSnapshot) -> some View {
         let (headline, detail, color) = snapshot.schedulingHint
+        let pbsSnippet = snapshot.recommendedPBSSnippet(fairshare: fairshare)
 
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             Circle()
                 .fill(color)
                 .frame(width: 6, height: 6)
                 .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(headline)
-                    .font(.system(size: 12, weight: .medium))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(headline)
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer(minLength: 6)
+                    QuietButton(
+                        title: copiedPBS ? "已复制" : "复制 #PBS",
+                        systemImage: copiedPBS ? "checkmark" : "doc.on.doc"
+                    ) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(pbsSnippet, forType: .string)
+                        copiedPBS = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedPBS = false
+                        }
+                    }
+                    .floatingHelp(pbsSnippet)
+                }
                 Text(detail)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -170,13 +189,19 @@ struct GPUPoolsTabView: View {
             Text(n.isPublic12hPool ? "12h" : "2h · \(n.ownerGroup)")
                 .foregroundStyle(.tertiary)
             Spacer()
-            Text("\(n.ngpusTotal - n.ngpusUsed)/\(n.ngpusTotal)")
-                .foregroundStyle(free > 0 ? .primary : .secondary)
+            if n.isOfflineOrReserved {
+                Text("预留")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text("\(free)/\(n.ngpusTotal)")
+                    .foregroundStyle(free > 0 ? .primary : .secondary)
+            }
         }
         .font(.system(size: 12))
         .monospacedDigit()
         .frame(height: Metrics.rowHeight)
-        .help(String(localized: "CPU \(n.ncpusUsed)/\(n.ncpusTotal) · GPU 已用 \(n.ngpusUsed)/\(n.ngpusTotal) · \(n.state)"))
+        .floatingHelp(String(localized: "CPU \(n.ncpusUsed)/\(n.ncpusTotal) · GPU 已用 \(n.ngpusUsed)/\(n.ngpusTotal) · \(n.state)"))
     }
 }
 
@@ -197,7 +222,7 @@ private struct PoolRows: View {
                         Text("FP16")
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(.tertiary)
-                            .help("不支持 BF16")
+                            .floatingHelp(String(localized: "不支持 BF16"))
                     }
                 }
                 .frame(width: 70, alignment: .leading)
@@ -243,7 +268,12 @@ extension ClusterSnapshot {
         } else if h200_2h > 0 {
             return (String(localized: "≤2h 池有 \(h200_2h) 张 H200 空闲"), String(localized: "12h 池已满。切成 walltime=02:00:00 的接力链即可开跑。"), .orange)
         } else if f2h > 0 && f12h == 0 {
-            return (String(localized: "H200 全满 · ≤2h 池还有 \(f2h) 张现代卡"), String(localized: "评测或探针任务可用 mem_per_gpu_gte_62=True + 02:00:00 抢卡。"), .blue)
+            let bestAlt = bestAlternativeModernPool?.gpuModel ?? "L40S"
+            return (
+                String(localized: "H200 全满 · ≤2h 池还有 \(f2h) 张现代卡"),
+                String(localized: "非同构任务可指定 gpu_model=\(bestAlt) + walltime<=02:00:00 立即抢卡。"),
+                .blue
+            )
         } else {
             return (String(localized: "现代卡负载高 · ≤2h \(f2h) / 12h \(f12h)"), String(localized: "建议挂好 ≤2h 接力链排队等回填，单用户最高并发 16 卡。"), .secondary)
         }
